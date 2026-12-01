@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react';
-import { goToPage, renderDocument } from './base.js';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import { goToPage, renderDocumentWith } from './base.js';
 
 type ViewerProps = {
   documentId: string;
@@ -12,14 +12,14 @@ type ViewerProps = {
 export const Viewer: React.FC<ViewerProps> = (props: ViewerProps) => {
   const viewerContainer = useRef<HTMLDivElement>(null);
   const latest = useRef(props);
-  useEffect(() => { latest.current = props; });
+  useLayoutEffect(() => { latest.current = props; });
   useEffect(() => {
     const container = viewerContainer.current;
     if (!container) return;
-    return renderDocument(props.workerSrc)(container, {
+    return renderDocumentWith(props.workerSrc, {
       page: latest.current.page,
       onPageChange: (page) => { latest.current.onPageChange?.(page); },
-    });
+    })(container);
   }, [props.workerSrc, props.documentUrl, props.documentId]);
 
   useEffect(() => {

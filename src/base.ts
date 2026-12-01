@@ -49,8 +49,12 @@ export type ViewerOptions = {
   readonly onPageChange?: ((page: number) => void) | undefined;
 };
 
-const clampPage = (numPages: number) => (page: number): number | undefined =>
-  Number.isInteger(page) ? Math.max(1, Math.min(page, numPages)) : undefined;
+const integerPage = (page: number): number | undefined => Number.isInteger(page) ? page : undefined;
+
+const clampPage = (numPages: number) => (page: number): number | undefined => {
+  const whole = integerPage(page);
+  return whole === undefined ? undefined : Math.max(1, Math.min(whole, numPages));
+};
 
 const pageJumps = new WeakMap<Element, (page: number) => void>();
 
@@ -257,8 +261,8 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   // Jumps requested before the document loads wait here; afterwards they go
   // straight to displayPage through the function installed on load.
-  let pendingPage = options.page;
-  let jumpTo: (page: number) => void = (page) => { pendingPage = page; };
+  let pendingPage = options.page === undefined ? undefined : integerPage(options.page);
+  let jumpTo: (page: number) => void = (page) => { pendingPage = integerPage(page) ?? pendingPage; };
   const jump = (page: number) => { jumpTo(page); };
   pageJumps.set(containerDiv, jump);
   signal.addEventListener('abort', () => {
@@ -308,6 +312,8 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       controlsDiv.appendChild(zoomSelect);
       wrapperDiv.appendChild(canvasContainer);
 
+      let reportedPage: number | null = null;
+
       const renderPage = async (page: number) => {
         const pdfPage = await upTo(pdfDocument.getPage(page));
         const originalPageWidth = Number(pdfPage.view[2]) - Number(pdfPage.view[0]) || defaultPageWidth;
@@ -331,18 +337,19 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
         // statement retains the operator list and decoded images of every page
         // the reader visited.
         if (previous !== null && previous.pdfPage !== pdfPage) previous.pdfPage.cleanup();
+        // Reported once the page and its text layer are in the DOM, and only if
+        // no later request has already superseded it.
+        if (!signal.aborted && page === requestedPage && reportedPage !== page) {
+          reportedPage = page;
+          options.onPageChange?.(page);
+        }
       };
 
       const clamp = clampPage(pdfDocument.numPages);
-      let reportedPage: number | null = null;
 
       const displayPage = (page: number): Promise<void> => {
         requestedPage = page;
         pageNumberInput.value = `${page}`;
-        if (reportedPage !== page) {
-          reportedPage = page;
-          options.onPageChange?.(page);
-        }
         // Frees the canvas synchronously so the next chain link can claim it.
         if (currentRenderTask !== null) currentRenderTask.cancel();
         renderChain = renderChain
@@ -454,7 +461,7 @@ const renderErrorMessage = (containerDiv: Element) => (errorMessage: string) => 
 // the DOM they were built for.
 const teardowns = new WeakMap<Element, () => void>();
 
-const renderDocumentIn = (workerSrc: string) => (containerDiv: Element, options: ViewerOptions): (() => void) => {
+const renderDocumentIn = (workerSrc: string, options: ViewerOptions) => (containerDiv: Element): (() => void) => {
   try {
     containerDiv.innerHTML = '';
     const documentUrl = containerDiv.getAttribute('data-document-url');
@@ -488,9 +495,9 @@ const renderDocumentIn = (workerSrc: string) => (containerDiv: Element, options:
   }
 };
 
-export const renderDocument = (workerSrc: string) => (containerDiv: Element, options: ViewerOptions = {}): (() => void) => {
+export const renderDocumentWith = (workerSrc: string, options: ViewerOptions) => (containerDiv: Element): (() => void) => {
   teardowns.get(containerDiv)?.();
-  const destroy = renderDocumentIn(workerSrc)(containerDiv, options);
+  const destroy = renderDocumentIn(workerSrc, options)(containerDiv);
   const teardown = () => {
     // A superseded render was already torn down when its replacement claimed
     // the container; running this again would blank the live viewer.
@@ -505,9 +512,11 @@ export const renderDocument = (workerSrc: string) => (containerDiv: Element, opt
   return teardown;
 };
 
+export const renderDocument = (workerSrc: string) => renderDocumentWith(workerSrc, {});
+
 const loadDocuments = (workerSrc: string) => () => {
   const containerDivs = document.getElementsByClassName('viewer-container');
-  Array.from(containerDivs).forEach((div) => renderDocument(workerSrc)(div));
+  Array.from(containerDivs).forEach(renderDocument(workerSrc));
 };
 
 export const init = (workerSrc: string) => {

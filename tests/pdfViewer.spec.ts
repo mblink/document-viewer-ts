@@ -1,16 +1,15 @@
+import type {} from '../example/example.js';
 import { Page, expect, test } from '@playwright/test';
+
+type Probe = { reported: number[]; goTo: (page: number) => void };
+type Mount = { update: (props: { page?: number; log: string }) => void; unmount: () => void; viewer: Element };
 
 declare global {
   interface Window {
     wait: (ms: number) => Promise<void>;
-    documentViewerHarness: {
-      goToPage: (containerDiv: Element) => (page: number) => void;
-      renderDocument: (workerSrc: string) => (
-        containerDiv: Element,
-        options?: { page?: number | undefined; onPageChange?: ((page: number) => void) | undefined },
-      ) => () => void;
-      workerSrc: string;
-    };
+    probes: Record<string, Probe>;
+    mounts: Record<string, Mount>;
+    logs: Record<string, number[]>;
   }
 }
 
@@ -40,6 +39,9 @@ test.describe('pdf viewer', () => {
     // so the wait belongs in the page rather than inline at seven call sites.
     await page.addInitScript(() => {
       window.wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+      window.probes = {};
+      window.mounts = {};
+      window.logs = {};
     });
     // Go to the starting url before each test.
     await page.goto('./viewer.html');
@@ -421,93 +423,259 @@ test.describe('pdf viewer', () => {
   });
 
   test.describe('page api', () => {
-    type PageProbe = { reported: number[]; input: string; numPages: number };
+    const within = { timeout: 20000 };
 
-    const probe = (page: Page, probeId: string, probeOptions: { page?: number }, probeJumps: number[]): Promise<PageProbe> =>
-      page.evaluate(async (args) => {
-        const { id, options, jumps } = args;
-        const { goToPage, renderDocument, workerSrc } = window.documentViewerHarness;
+    const openVanilla = (page: Page, id: string, initial?: number) =>
+      page.evaluate(({ fixtureUrl, id: probeId, initial: initialPage }) => {
+        const { goToPage, renderDocumentWith, workerSrc } = window.documentViewerHarness;
         const div = document.createElement('div');
         div.className = 'viewer-container';
-        div.id = id;
-        div.setAttribute('data-document-url', args.fixtureUrl);
-        document.body.appendChild(div);
-
-        const reported: number[] = [];
-        renderDocument(workerSrc)(div, { ...options, onPageChange: (p) => { reported.push(p); } });
-        await window.wait(3000);
-        for (const j of jumps) {
-          goToPage(div)(j);
-          await window.wait(500);
-        }
-        await window.wait(1500);
-        const input = div.querySelector('input.page-number-input');
-        const count = div.querySelector('.page-number > div:last-child');
-        return {
-          reported,
-          input: input instanceof HTMLInputElement ? input.value : '',
-          numPages: Number(count?.textContent),
-        };
-      }, { fixtureUrl: fixture, id: probeId, options: probeOptions, jumps: probeJumps });
-
-    test('opens on the page option and reports it', async ({ page }) => {
-      const result = await probe(page, 'page-api-1', { page: 4 }, []);
-      expect(result.input).toBe('4');
-      expect(result.reported).toEqual([4]);
-    });
-
-    test('jumps when goToPage is called and reports each distinct page', async ({ page }) => {
-      const result = await probe(page, 'page-api-2', {}, [3, 3, 5]);
-      expect(result.input).toBe('5');
-      expect(result.reported).toEqual([1, 3, 5]);
-    });
-
-    test('reports pages reached through the controls', async ({ page }) => {
-      const result = await page.evaluate(async (fixtureUrl) => {
-        const { renderDocument, workerSrc } = window.documentViewerHarness;
-        const div = document.createElement('div');
-        div.className = 'viewer-container';
-        div.id = 'page-api-3';
+        div.id = probeId;
         div.setAttribute('data-document-url', fixtureUrl);
         document.body.appendChild(div);
         const reported: number[] = [];
-        renderDocument(workerSrc)(div, { onPageChange: (p) => { reported.push(p); } });
-        await window.wait(3000);
-        div.querySelector<HTMLButtonElement>('.next-button')?.click();
-        await window.wait(1000);
-        const input = div.querySelector<HTMLInputElement>('input.page-number-input');
-        if (input !== null) {
-          input.value = '7';
-          input.dispatchEvent(new Event('change'));
-        }
-        await window.wait(1000);
-        return reported;
-      }, fixture);
-      expect(result).toEqual([1, 2, 7]);
+        renderDocumentWith(workerSrc, { page: initialPage, onPageChange: (p) => { reported.push(p); } })(div);
+        window.probes[probeId] = { reported, goTo: goToPage(div) };
+        return div.querySelector('input.page-number-input') === null;
+      }, { fixtureUrl: fixture, id, initial });
+
+    const jump = (page: Page, id: string, target: number) =>
+      page.evaluate(({ id: probeId, target: n }) => { window.probes[probeId]?.goTo(n); }, { id, target });
+
+    const reportedOf = (page: Page, id: string) =>
+      page.evaluate((probeId) => window.probes[probeId]?.reported.slice() ?? [], id);
+
+    const expectReported = (page: Page, id: string, pages: number[]) =>
+      expect.poll(() => reportedOf(page, id), within).toEqual(pages);
+
+    const textOf = (page: Page, id: string) => page.locator(`#${id} .text-layer`).innerText();
+
+    const expectText = (page: Page, id: string, expected: string) =>
+      expect.poll(() => textOf(page, id), within).toBe(expected);
+
+    const numPagesOf = async (page: Page, id: string) =>
+      Number(await page.locator(`#${id} .page-number > div:last-child`).textContent());
+
+    // Each page's text, read from a viewer opened on that page, so a viewer that
+    // renders the wrong page for a request cannot match.
+    const pageTexts = async (page: Page, pages: number[]) => {
+      await Promise.all(pages.map((n) => openVanilla(page, `ref-${n}`, n)));
+      await Promise.all(pages.map((n) => expectReported(page, `ref-${n}`, [n])));
+      const texts = await Promise.all(pages.map((n) => textOf(page, `ref-${n}`)));
+      expect(new Set(texts).size).toBe(pages.length);
+      expect(texts.every((t) => t.length > 0)).toBe(true);
+      return (n: number): string => texts[pages.indexOf(n)] ?? '';
+    };
+
+    const mountReact = (page: Page, id: string, props: { page?: number; log: string }) =>
+      page.evaluate(({ fixtureUrl, id: mountId, props: first }) => {
+        const { mountViewer, workerSrc } = window.documentViewerHarness;
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const toProps = (p: { page?: number; log: string }) => ({
+          documentId: mountId,
+          documentUrl: fixtureUrl,
+          workerSrc,
+          page: p.page,
+          onPageChange: (n: number) => { (window.logs[p.log] ??= []).push(n); },
+        });
+        const mounted = mountViewer(host, toProps(first));
+        window.mounts[mountId] = {
+          update: (p) => { mounted.update(toProps(p)); },
+          unmount: mounted.unmount,
+          viewer: host,
+        };
+      }, { fixtureUrl: fixture, id, props });
+
+    const updateReact = (page: Page, id: string, props: { page?: number; log: string }) =>
+      page.evaluate(({ id: mountId, props: next }) => { window.mounts[mountId]?.update(next); }, { id, props });
+
+    const logOf = (page: Page, log: string) =>
+      page.evaluate((name) => (window.logs[name] ?? []).slice(), log);
+
+    const expectLog = (page: Page, log: string, pages: number[]) =>
+      expect.poll(() => logOf(page, log), within).toEqual(pages);
+
+    test('opens on the page option and reports it once the page is displayed', async ({ page }) => {
+      const loading = await openVanilla(page, 'p1', 4);
+      expect(loading).toBe(true);
+      await expectReported(page, 'p1', [4]);
+      const text = await pageTexts(page, [1, 4]);
+      await expectText(page, 'p1', text(4));
     });
 
-    test('clamps out-of-range pages and ignores non-integers', async ({ page }) => {
-      const high = await probe(page, 'page-api-4', {}, [100000]);
-      expect(high.numPages).toBeGreaterThan(1);
-      expect(high.input).toBe(`${high.numPages}`);
-      expect(high.reported).toEqual([1, high.numPages]);
+    test('jumps on goToPage, and neither a repeat nor a same-page redraw is reported again', async ({ page }) => {
+      await openVanilla(page, 'p2');
+      await expectReported(page, 'p2', [1]);
+      const text = await pageTexts(page, [1, 3, 5]);
+      await expectText(page, 'p2', text(1));
 
-      const low = await probe(page, 'page-api-5', {}, [3, 0, -5]);
-      expect(low.input).toBe('1');
-      expect(low.reported).toEqual([1, 3, 1]);
+      await jump(page, 'p2', 3);
+      await expectReported(page, 'p2', [1, 3]);
+      await expectText(page, 'p2', text(3));
+      await jump(page, 'p2', 3);
 
-      const ignored = await probe(page, 'page-api-6', {}, [2, 2.5, Number.NaN]);
-      expect(ignored.input).toBe('2');
-      expect(ignored.reported).toEqual([1, 2]);
+      const layer = page.locator('#p2 .text-layer > .textLayer');
+      await layer.evaluate((el) => { el.setAttribute('data-stale', ''); });
+      await page.locator('#p2 .zoom-select').selectOption('100');
+      await expect(page.locator('#p2 .text-layer > .textLayer[data-stale]')).toHaveCount(0, within);
+      await expectText(page, 'p2', text(3));
 
-      const initial = await probe(page, 'page-api-7', { page: 100000 }, []);
-      expect(initial.input).toBe(`${initial.numPages}`);
+      await jump(page, 'p2', 5);
+      await expectReported(page, 'p2', [1, 3, 5]);
+      await expectText(page, 'p2', text(5));
     });
 
-    test('a viewer given neither option starts on page one', async ({ page }) => {
-      const result = await probe(page, 'page-api-8', {}, []);
-      expect(result.input).toBe('1');
-      await expect(page.locator('#doc-1 input.page-number-input')).toHaveValue('1');
+    test('reports pages reached through the controls', async ({ page }) => {
+      await openVanilla(page, 'p3');
+      await expectReported(page, 'p3', [1]);
+      const text = await pageTexts(page, [1, 2, 7]);
+
+      await page.locator('#p3 .next-button').click();
+      await expectReported(page, 'p3', [1, 2]);
+      await expectText(page, 'p3', text(2));
+
+      const input = page.locator('#p3 input.page-number-input');
+      await input.fill('7');
+      await input.blur();
+      await expectReported(page, 'p3', [1, 2, 7]);
+      await expectText(page, 'p3', text(7));
+    });
+
+    test('clamps out-of-range pages to the first and last page', async ({ page }) => {
+      await openVanilla(page, 'p4', 4);
+      await expectReported(page, 'p4', [4]);
+      const last = await numPagesOf(page, 'p4');
+      expect(last).toBeGreaterThan(4);
+      const text = await pageTexts(page, [1, 4, last]);
+
+      await jump(page, 'p4', 0);
+      await expectReported(page, 'p4', [4, 1]);
+      await expectText(page, 'p4', text(1));
+      await jump(page, 'p4', 4);
+      await expectReported(page, 'p4', [4, 1, 4]);
+      await jump(page, 'p4', -5);
+      await expectReported(page, 'p4', [4, 1, 4, 1]);
+      await expectText(page, 'p4', text(1));
+      await jump(page, 'p4', 100000);
+      await expectReported(page, 'p4', [4, 1, 4, 1, last]);
+      await expectText(page, 'p4', text(last));
+
+      await openVanilla(page, 'p4-initial', 100000);
+      await expectReported(page, 'p4-initial', [last]);
+      await expectText(page, 'p4-initial', text(last));
+    });
+
+    test('ignores jumps to non-integer pages', async ({ page }) => {
+      await openVanilla(page, 'p5');
+      await expectReported(page, 'p5', [1]);
+      const text = await pageTexts(page, [1, 2, 3]);
+      await jump(page, 'p5', 2);
+      await expectReported(page, 'p5', [1, 2]);
+      await jump(page, 'p5', 2.5);
+      await jump(page, 'p5', Number.NaN);
+      await jump(page, 'p5', Number.POSITIVE_INFINITY);
+      await jump(page, 'p5', 3);
+      await expectReported(page, 'p5', [1, 2, 3]);
+      await expectText(page, 'p5', text(3));
+    });
+
+    test('a non-integer jump while loading keeps the earlier pending page', async ({ page }) => {
+      const loading = await openVanilla(page, 'p6', 4);
+      expect(loading).toBe(true);
+      await jump(page, 'p6', 2.5);
+      await jump(page, 'p6', Number.NaN);
+      await expectReported(page, 'p6', [4]);
+      const text = await pageTexts(page, [1, 4]);
+      await expectText(page, 'p6', text(4));
+    });
+
+    test('a request superseded before it renders is never reported', async ({ page }) => {
+      await openVanilla(page, 'p7');
+      await expectReported(page, 'p7', [1]);
+      await page.evaluate(() => {
+        window.probes.p7?.goTo(2);
+        window.probes.p7?.goTo(1);
+      });
+      await jump(page, 'p7', 3);
+      await expectReported(page, 'p7', [1, 3]);
+    });
+
+    test('the curried renderer still maps over a list of containers', async ({ page }) => {
+      const teardowns = await page.evaluate(({ fixtureUrl }) => {
+        const { renderDocument, workerSrc } = window.documentViewerHarness;
+        const divs = [0, 1].map((i) => {
+          const div = document.createElement('div');
+          div.className = 'viewer-container';
+          div.id = `mapped-${i}`;
+          div.setAttribute('data-document-url', fixtureUrl);
+          document.body.appendChild(div);
+          return div;
+        });
+        return divs.map(renderDocument(workerSrc)).length;
+      }, { fixtureUrl: fixture });
+      expect(teardowns).toBe(2);
+      await expect(page.locator('#mapped-1 .textLayer')).toBeAttached(within);
+    });
+
+    test('react: a page prop change after load jumps the viewer', async ({ page }) => {
+      await mountReact(page, 'r1', { page: 3, log: 'r1' });
+      await expectLog(page, 'r1', [3]);
+      const text = await pageTexts(page, [3, 5]);
+      await expectText(page, 'r1', text(3));
+      await updateReact(page, 'r1', { page: 5, log: 'r1' });
+      await expectLog(page, 'r1', [3, 5]);
+      await expectText(page, 'r1', text(5));
+    });
+
+    test('react: a page prop changed while loading wins, and a non-integer one is ignored', async ({ page }) => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(fixture, async (route) => {
+        await gate;
+        await route.continue();
+      });
+
+      await mountReact(page, 'r2', { page: 2, log: 'r2' });
+      await updateReact(page, 'r2', { page: 4, log: 'r2' });
+      await page.waitForTimeout(200);
+      await updateReact(page, 'r2', { page: 2.5, log: 'r2' });
+      await page.waitForTimeout(200);
+      expect(await page.locator('#r2 input.page-number-input').count()).toBe(0);
+      expect(await logOf(page, 'r2')).toEqual([]);
+
+      release();
+      await expectLog(page, 'r2', [4]);
+      const text = await pageTexts(page, [2, 4]);
+      await expectText(page, 'r2', text(4));
+    });
+
+    test('react: a replaced onPageChange receives later reports', async ({ page }) => {
+      await mountReact(page, 'r3', { log: 'r3-a' });
+      await expectLog(page, 'r3-a', [1]);
+      await updateReact(page, 'r3', { page: 3, log: 'r3-b' });
+      await expectLog(page, 'r3-b', [3]);
+      expect(await logOf(page, 'r3-a')).toEqual([1]);
+    });
+
+    test('react: unmounting tears the viewer down without errors', async ({ page }) => {
+      const errors: string[] = [];
+      page.on('pageerror', (e) => errors.push(String(e)));
+      await mountReact(page, 'r4', { page: 2, log: 'r4' });
+      await expectLog(page, 'r4', [2]);
+      const state = await page.evaluate(async () => {
+        const mount = window.mounts.r4;
+        const viewer = document.getElementById('r4');
+        if (mount === undefined || viewer === null) return null;
+        mount.unmount();
+        await window.wait(100);
+        window.documentViewerHarness.goToPage(viewer)(3);
+        await window.wait(1500);
+        return { children: viewer.children.length, rendered: viewer.classList.contains('document-viewer-ts') };
+      });
+      expect(state).toEqual({ children: 0, rendered: false });
+      expect(await logOf(page, 'r4')).toEqual([2]);
+      expect(errors).toEqual([]);
     });
   });
 });

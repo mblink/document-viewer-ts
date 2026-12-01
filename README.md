@@ -110,7 +110,7 @@ Both props are optional; a viewer given neither behaves as before.
 | React prop | Type | Meaning |
 | --- | --- | --- |
 | `page` | `number` | 1-based page to show. The viewer jumps to it whenever it changes. |
-| `onPageChange` | `(page: number) => void` | Called with the 1-based page each time the displayed page changes: the first page shown, the prev/next buttons, the page-number input, arrow keys, and a `page` change. Repeats of the same page are not reported. |
+| `onPageChange` | `(page: number) => void` | Called with the 1-based page once it is displayed (its text layer is in the DOM) after the first load, the prev/next buttons, the page-number input, arrow keys or a `page` change. A page that was requested but superseded before it rendered, and a redraw of the same page (zoom, resize), are not reported. |
 
 ```
 import React, { useState } from 'react'
@@ -131,16 +131,16 @@ Out-of-range pages are clamped to `1..numPages`, matching the page-number input.
 
 #### Vanilla JS
 
-`init` renders every `.viewer-container` with default options. To use the page API, render a container yourself:
+`init` renders every `.viewer-container` with default options. To use the page API, render a container yourself with `renderDocumentWith(workerSrc, options)(container)`; `renderDocument(workerSrc)(container)` is the same without options:
 
 ```
-import { goToPage, renderDocument } from 'document-viewer-ts'
+import { goToPage, renderDocumentWith } from 'document-viewer-ts'
 
 const container = document.getElementById('doc-1');
-const teardown = renderDocument(workerSrc)(container, {
+const teardown = renderDocumentWith(workerSrc, {
   page: 3,                                  // optional initial page
   onPageChange: (page) => console.log(page) // optional
-});
+})(container);
 
 goToPage(container)(5); // jump later; same clamping rules
 ```
