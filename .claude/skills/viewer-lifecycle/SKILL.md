@@ -17,14 +17,17 @@ These are the properties that must hold. The mechanism enforcing them may change
 4. **Teardown releases everything, exactly once.** In-flight render task, resize listener, the `PDFDocumentLoadingTask` (which owns a **worker** — leaking it leaks a thread).
 5. **A container renders once.** `init()` calls into the viewer twice (immediately and again on `window.load`), and React StrictMode mounts effects twice. Re-rendering a container must tear down the previous render first.
 6. **The user's intent wins over completion order.** The page shown must be the last page requested, not whichever render happened to finish last.
+7. **Never display a page that is not `shown` and reported.** A cancelled flight that already painted is not held until something replaces its pixels; it is cleared. While a replacement loads, the viewer is blank rather than showing the page it abandoned. (Transiently, a flight's own pixels are visible while it extracts text; they stay unreported and are cleared if it is cancelled.)
+8. **A flight that ends without showing its page because the viewer had no layout schedules a reconcile.** A viewer hidden and revealed within one frame produces no resize notification, so nothing else would retry. `retry` allows one retry per key.
 
 ## How they are enforced today
 
 | Invariant | Mechanism |
 | --- | --- |
 | 1 | `canvasFree` — a render waits for the previous render task to settle before it paints, so a cancelled task has released the canvas first |
-| 2, 6 | One `state` record (`requested`, `shown`, `flight`, `reported`) and one `reconcile()` run after every event. A page request, resize or zoom replaces the `flight`; a render checks `isCurrent()` after every await and a superseded one never paints |
-| 2 | The text layer is built detached and attached only while its flight `isCurrent()` |
+| 2, 6 | One `state` record (`requested`, `shown`, `flight`, `reported`) and one `reconcile()` run after every event. A page request, resize or zoom replaces the `flight`; a render calls `stillCurrent()` synchronously where each await resumes, immediately before it starts a render or touches the DOM, so a superseded one never paints |
+| 2 | The text layer is built detached; the currency check, `replaceChildren` and `show()` run in one synchronous step |
+| 2 | `blank()` — the canvas and text layer hold only the `shown` page or nothing: `paint()` empties the text layer, and cancelling a flight that painted empties both once the canvas is free (`blankWhenFree`), unless a later render has claimed it |
 | 2 | `sweep()` — every page object a flight fetched is released as soon as it is neither `shown` nor in the current `flight`, painted or not |
 | 3 | `isCancelled`, plus `!isCurrent()`, checked in the flight's `catch` — covers `RenderingCancelledException`, a superseded flight and teardown |
 | 4 | An `AbortController`. `destroy()` is just `controller.abort()`; each resource registers its own release on the signal, and every listener is added with `{ signal }` so the DOM removes it |
@@ -34,6 +37,7 @@ These are the properties that must hold. The mechanism enforcing them may change
 Two details that look like style but are load-bearing:
 
 - **`cancelFlight()` runs synchronously inside `reconcile()`, before the replacement flight starts.** The cancelled flight's render task is cancelled and its pages swept at once; the replacement then waits on `canvasFree`.
+- **Check currency where the await resumes, not inside a helper.** A `.then` that checks and returns the value leaves microtasks between the check and the resumption, so a navigation can cancel the flight and the stale one still calls `render()`. `await p; stillCurrent();` keeps the check and the render start in one synchronous step.
 - **A viewer with no width renders nothing.** `reconcile()` returns when the container is hidden and a flight that finds zero width after its `getPage` ends without painting; the reveal's resize event is what renders it. Nothing may mark a page `shown` unless its canvas and text layer are both attached.
 - **The text layer is rebuilt into a detached fragment and swapped in.** Two concurrent runs that each cleared and refilled the live container is what garbled it on resize. Build detached, check you are still current, then `replaceChildren`.
 
@@ -46,12 +50,13 @@ Two details that look like style but are load-bearing:
     p.then((a) => { signal.throwIfAborted(); return a; });
   ```
 
-  That leaves `throwIfAborted` at one site and makes the guarded form the shorter one to write, so a bare `await` in a render path reads as obviously wrong rather than looking identical to a correct one. A throw also unwinds into the funnel that already handles cancellation, where an early `return` silently skips the rest of the function. Nothing in TypeScript can *reject* a bare `await` — this is the strongest available substitute.
+  That leaves `throwIfAborted` at one site (this suits the load path, where nothing is started on resumption; a render path whose resumption starts work checks the flight synchronously at the resumption site instead) and makes the guarded form the shorter one to write, so a bare `await` in a render path reads as obviously wrong rather than looking identical to a correct one. A throw also unwinds into the funnel that already handles cancellation, where an early `return` silently skips the rest of the function. Nothing in TypeScript can *reject* a bare `await` — this is the strongest available substitute.
 - **An abort is not identifiable from the error alone.** pdf.js rejects in-flight work with a plain `Error` (`"Loading aborted"`) when the loading task is destroyed, so the funnel has to consult the signal directly — `ignorable = signal.aborted || isCancelled(err)`. Do not widen `isCancelled` to match `AbortError` by name instead: that swallows aborts the viewer did not cause (a service worker, a bfcache restore) and leaves the spinner up with no error shown.
 - **Register listeners with `{ signal }`, never bare.** The listeners on `containerDiv` are the dangerous ones — that element is owned by the *caller* and outlives the viewer, so a bare listener retains the whole dead closure (document proxy, canvas backing store, text content) for the life of the page.
 - **One `ResizeObserver` on the container per viewer, not a window listener per page view.** A window listener never fires when a tab, accordion or modal reveals the container, which leaves it stuck at a 0x0 canvas. Observe once and call `reconcile()`, which ignores zero widths and does nothing when the page, width and zoom on screen already match.
 - **Never fire a render without handling its rejection.** `@typescript-eslint/no-floating-promises` is an **error** here specifically because a discarded render promise is what let the canvas race go unnoticed. Use `void` only where the promise carries its own `.catch`.
 - **Teardown is idempotent and must be safe to call at any point** — before load completes, mid-render, twice in a row.
+- **The React wrapper requests a changed `page` in a layout effect declared before the one that installs the latest `onPageChange`.** A passive effect runs after microtasks, so a page the commit supersedes could still be reported to the callback the same commit installed.
 - **The React effect must tear down and clear the container.** Its dependency array includes `workerSrc`, `documentUrl` and `documentId`: changing any of them is a *different document*, so the old one must be destroyed, not reused.
 
 ## pdf.js asset wiring

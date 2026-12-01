@@ -76,7 +76,7 @@ The shared root cause: **the assertion measures something the code guarantees fo
 
 Not every guard can be covered. A superseded text-layer run landing last under pdf.js 6 has no failing control on geometry: the layer is sized by CSS, so identical geometry results. Content can differ, which is why page-API tests compare text. Say so rather than writing an assertion that merely passes.
 
-The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage` or `getTextContent` — and observes `render`, `painted` and `cleanup` calls without sleeping.
+The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettles`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage`, `getTextContent` or `render` — and observes `render`, `cancel`, `painted`, `gotText` and `cleanup` calls without sleeping. A held `getTextContent` runs at once and holds only its result, so release resumes the viewer within microtasks. A held `render` settles only on release and records a `cancel` that arrives meanwhile. `afterRenderSettles(page, fn)` runs `fn` one microtask after the viewer's own reaction to that render settling, which is how a test lands a navigation between two microtasks of the viewer. To wait for the effect of a released call, wait for its event and then a macrotask (`flush`), not a sleep.
 
 ## The DOM contract
 

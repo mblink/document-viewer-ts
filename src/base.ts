@@ -109,15 +109,13 @@ class Superseded extends Error {}
 type LayerSlot = { current: TextLayer | null };
 
 const scaleTextLayer = async (
-  textLayerDiv: HTMLDivElement,
   textContent: TextContent,
   pdfPage: PDFPageProxy,
   canvas: HTMLCanvasElement,
   viewport: PageViewport,
   renderScale: number,
   slot: LayerSlot,
-  isStillCurrent: () => boolean,
-): Promise<boolean> => {
+): Promise<HTMLDivElement> => {
   const textLayerFragment = document.createElement('div');
   textLayerFragment.className = 'textLayer';
   // renderScale is the scale the viewport was actually built at, so this
@@ -132,9 +130,7 @@ const scaleTextLayer = async (
   slot.current?.cancel();
   slot.current = layer;
   await layer.render();
-  if (!isStillCurrent()) return false;
-  textLayerDiv.replaceChildren(textLayerFragment);
-  return true;
+  return textLayerFragment;
 };
 
 const createLoadingIndicator = () => {
@@ -223,6 +219,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // claims a canvas the first still holds, so a flight waits for this before
   // painting.
   let canvasFree: Promise<void> = Promise.resolve();
+  let retried: RenderKey | null = null;
 
   // pdf.js caches every page it hands out; without this a long official
   // statement retains the operator list and decoded images of every page the
@@ -237,10 +234,27 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     });
   };
 
+  const blank = () => {
+    canvas.width = 0;
+    canvas.height = 0;
+    textLayerDiv.replaceChildren();
+  };
+
+  // A cancelled render may still draw until it settles, so the pixels it
+  // leaves are cleared once the canvas is free, unless a later render has
+  // claimed it by then.
+  const blankWhenFree = () => {
+    const settled = canvasFree;
+    void settled.then(() => { if (canvasFree === settled) blank(); });
+  };
+
   const cancelFlight = () => {
     const flight = state.flight;
     state.flight = null;
-    if (flight?.stage.tag === 'painting') flight.stage.task.cancel();
+    if (flight?.stage.tag === 'painting') {
+      flight.stage.task.cancel();
+      blankWhenFree();
+    }
     layerSlot.current?.cancel();
     sweep();
   };
@@ -255,6 +269,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     if (signal.aborted || state.flight !== flight) return;
     state.shown = shown;
     state.flight = null;
+    retried = null;
     sweep();
     report(shown.key.page);
   };
@@ -267,6 +282,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   const paint = (flight: Flight, pdfPage: PDFPageProxy, viewport: PageViewport): RenderTask => {
     state.shown = null;
+    textLayerDiv.replaceChildren();
     sweep();
     canvas.width = viewport.width;
     canvas.height = viewport.height;
@@ -279,41 +295,55 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   const run = async (pdfDocument: PDFDocumentProxy, flight: Flight): Promise<void> => {
     const isCurrent = () => !signal.aborted && state.flight === flight;
-    const during = <A>(p: Promise<A>): Promise<A> => p.then((a) => {
+    // Checked synchronously where an await resumes: a check made inside a
+    // helper promise leaves microtasks between it and the resumption.
+    const stillCurrent = () => {
       if (!isCurrent()) throw new Superseded();
-      return a;
-    });
+    };
+    let unlaid = false;
     try {
       const pdfPage = await pdfDocument.getPage(flight.key.page);
       adopt(flight, pdfPage);
-      await during(canvasFree);
+      await canvasFree;
+      stillCurrent();
       // A viewer hidden since the request has no width to render at; it
       // renders when it is revealed.
       const width = (containerDiv as HTMLElement).clientWidth;
-      if (width === 0) return;
+      if (width === 0) {
+        unlaid = true;
+        return;
+      }
       const zoom = parseInt(zoomSelect.value);
       const originalPageWidth = Number(pdfPage.view[2]) - Number(pdfPage.view[0]) || defaultPageWidth;
       const renderScale = fittedScale(pdfPage, getZoomVal(originalPageWidth));
       const viewport = pdfPage.getViewport({ scale: renderScale });
-      await during(paint(flight, pdfPage, viewport).promise);
-      const textContent = await during(pdfPage.getTextContent());
+      await paint(flight, pdfPage, viewport).promise;
+      stillCurrent();
+      const textContent = await pdfPage.getTextContent();
+      stillCurrent();
       // pdf.js sizes the layer as --total-scale-factor * the raw page width, so
       // this must come from the laid-out canvas: deriving it from the container
       // overshoots wherever .wrapper reserves a classic scrollbar. A canvas
       // that is not laid out cannot carry a text layer.
-      if (canvas.offsetWidth === 0 || viewport.width === 0) return;
+      if (canvas.offsetWidth === 0 || viewport.width === 0) {
+        blank();
+        unlaid = true;
+        return;
+      }
       (containerDiv as HTMLElement).style
         .setProperty('--scale-factor', `${canvas.offsetWidth / originalPageWidth}`);
-      const attached = await scaleTextLayer(
-        textLayerDiv, textContent, pdfPage, canvas, viewport, renderScale, layerSlot, isCurrent,
-      );
-      if (attached) show(flight, { key: { page: flight.key.page, width, zoom }, pdfPage });
+      const textLayer = await scaleTextLayer(textContent, pdfPage, canvas, viewport, renderScale, layerSlot);
+      stillCurrent();
+      textLayerDiv.replaceChildren(textLayer);
+      show(flight, { key: { page: flight.key.page, width, zoom }, pdfPage });
     } catch (err) {
       if (!isCurrent() || isCancelled(err)) return;
       handleError(containerDiv)(err);
     } finally {
-      if (state.flight === flight) state.flight = null;
+      const current = state.flight === flight;
+      if (current) state.flight = null;
       sweep();
+      if (current && unlaid) retry(flight.key);
     }
   };
 
@@ -347,6 +377,16 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       resizeFrame = 0;
       reconcile();
     });
+  };
+
+  // A flight that ended because the viewer had no layout leaves its page
+  // unshown, and a viewer hidden and revealed within one frame produces no
+  // resize notification, so the next frame reconciles. The same key is retried
+  // once, which keeps a viewer that never lays out from rendering every frame.
+  const retry = (key: RenderKey) => {
+    if (retried !== null && sameKey(retried, key)) return;
+    retried = key;
+    scheduleReconcile();
   };
 
   const request = (page: number) => {

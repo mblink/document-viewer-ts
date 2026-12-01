@@ -1,24 +1,32 @@
-import { type ComponentProps, createElement } from 'react';
+import { type ComponentProps, Fragment, createElement, startTransition, useLayoutEffect } from 'react';
 import { GlobalWorkerOptions, type PDFDocumentProxy, type PDFPageProxy, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { Viewer, goToPage, init, renderDocument, renderDocumentWith } from '../dist/es2020/index.js';
+import type { RenderTask } from 'pdfjs-dist/types/src/display/api';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 
 type ViewerProps = ComponentProps<typeof Viewer>;
 
-type HoldPoint = 'getPage' | 'getTextContent';
+type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 type PdfEvent = {
-  readonly kind: 'getPage' | 'gotPage' | 'gotText' | 'render' | 'painted' | 'cleanup';
+  readonly kind: 'getPage' | 'gotPage' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
   readonly page: number;
+};
+
+type MountedViewer = {
+  update: (props: ViewerProps) => void;
+  updateInTransition: (props: ViewerProps, afterLayout: () => void) => void;
+  unmount: () => void;
 };
 
 declare global {
   interface Window {
     documentViewerHarness: {
+      afterRenderSettles: (page: number, run: () => void) => void;
       goToPage: typeof goToPage;
       hold: (point: HoldPoint, page: number) => () => void;
       hooksReady: Promise<void>;
-      mountViewer: (container: Element, props: ViewerProps) => { update: (props: ViewerProps) => void; unmount: () => void };
+      mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
       renderDocument: typeof renderDocument;
       pdfEvents: () => ReadonlyArray<PdfEvent>;
       renderDocumentWith: typeof renderDocumentWith;
@@ -31,16 +39,33 @@ const workerSrc = 'http://localhost:8080/pdf.worker.min.mjs';
 
 init(workerSrc);
 
-const mountViewer = (container: Element, props: ViewerProps) => {
+const noop = (): void => undefined;
+
+type CommitProbeProps = { readonly run: () => void };
+
+const CommitProbe = (props: CommitProbeProps) => {
+  useLayoutEffect(() => { props.run(); });
+  return null;
+};
+
+const tree = (props: ViewerProps, afterLayout: () => void) =>
+  createElement(Fragment, null, createElement(Viewer, props), createElement(CommitProbe, { run: afterLayout }));
+
+// The probe renders after the viewer, so its layout effect runs once the
+// viewer's own layout effects of the same commit have run and before any
+// passive effect.
+const mountViewer = (container: Element, props: ViewerProps): MountedViewer => {
   const root = createRoot(container);
-  flushSync(() => { root.render(createElement(Viewer, props)); });
+  flushSync(() => { root.render(tree(props, noop)); });
   return {
-    update: (next: ViewerProps) => { flushSync(() => { root.render(createElement(Viewer, next)); }); },
+    update: (next) => { flushSync(() => { root.render(tree(next, noop)); }); },
+    updateInTransition: (next, afterLayout) => {
+      startTransition(() => { root.render(tree(next, afterLayout)); });
+    },
     unmount: () => { root.unmount(); },
   };
 };
 
-const noop = (): void => undefined;
 const events: PdfEvent[] = [];
 const holds = new Map<string, Promise<void>>();
 const holdKey = (point: HoldPoint, page: number) => `${point}:${page}`;
@@ -53,6 +78,44 @@ const hold = (point: HoldPoint, page: number): (() => void) => {
     holds.delete(key);
     release.run();
   };
+};
+
+class HeldRenderCancelled extends Error {
+  override name = 'RenderingCancelledException';
+}
+
+const settledRenders = new Map<number, Promise<void>>();
+
+// Runs `run` in a microtask queued by the first reaction to the page's render
+// settling that comes after the viewer's own, which is how a test lands a
+// navigation between two microtasks of the viewer.
+const afterRenderSettles = (page: number, run: () => void): void => {
+  const queue = () => { queueMicrotask(run); };
+  settledRenders.get(page)?.then(queue, queue);
+};
+
+// A held render settles only once released, as one that is slow to finish
+// does; a cancel while held is recorded and applies on release.
+const instrumentRender = (task: RenderTask, page: number): void => {
+  const gate = holds.get(holdKey('render', page));
+  const real = task.promise;
+  real.then(noop, noop);
+  const cancelled = { value: false };
+  const cancelReal = task.cancel.bind(task);
+  task.cancel = (extraDelay?: number) => {
+    events.push({ kind: 'cancel', page });
+    cancelled.value = true;
+    cancelReal(extraDelay);
+  };
+  const promise = gate === undefined
+    ? real
+    : gate.then(async () => {
+      if (cancelled.value) throw new HeldRenderCancelled('held render cancelled');
+      await real;
+    });
+  Object.defineProperty(task, 'promise', { value: promise });
+  settledRenders.set(page, promise);
+  promise.then(() => events.push({ kind: 'painted', page }), noop);
 };
 
 const isDocumentProto = (proto: unknown): proto is PDFDocumentProxy =>
@@ -89,10 +152,13 @@ const installHooks = async (): Promise<void> => {
     return pdfPage;
   };
 
+  // The call runs at once and only its result is held, so a released call
+  // resumes its caller within microtasks rather than after a worker round trip.
   const originalGetTextContent = pageProto.getTextContent;
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
-    await holds.get(holdKey('getTextContent', this.pageNumber));
+    const gate = holds.get(holdKey('getTextContent', this.pageNumber));
     const content = await originalGetTextContent.call(this, params);
+    await gate;
     events.push({ kind: 'gotText', page: this.pageNumber });
     return content;
   };
@@ -100,9 +166,8 @@ const installHooks = async (): Promise<void> => {
   const originalRender = pageProto.render;
   pageProto.render = function (params: Parameters<PDFPageProxy['render']>[0]) {
     const task = originalRender.call(this, params);
-    const page = this.pageNumber;
-    events.push({ kind: 'render', page });
-    task.promise.then(() => events.push({ kind: 'painted', page }), () => undefined);
+    events.push({ kind: 'render', page: this.pageNumber });
+    instrumentRender(task, this.pageNumber);
     return task;
   };
 
@@ -115,6 +180,7 @@ const installHooks = async (): Promise<void> => {
 
 // Every export is reached through the package root, as a consumer would.
 window.documentViewerHarness = {
+  afterRenderSettles,
   goToPage,
   hold,
   hooksReady: installHooks(),
