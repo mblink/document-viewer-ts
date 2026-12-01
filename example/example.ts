@@ -9,8 +9,9 @@ type ViewerProps = ComponentProps<typeof Viewer>;
 
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 type PdfEvent = {
-  readonly kind: 'getPage' | 'gotPage' | 'textReady' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
+  readonly kind: 'getPage' | 'gotPage' | 'getText' | 'textReady' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
   readonly page: number;
+  readonly hidden: boolean;
 };
 
 type MountedViewer = {
@@ -67,6 +68,18 @@ const mountViewer = (container: Element, props: ViewerProps): MountedViewer => {
 };
 
 const events: PdfEvent[] = [];
+
+// True when every page box on the page measures zero, which is how a hidden
+// viewer looks from outside; recorded with each event so a test can tell pdf
+// work done for a viewer nobody can see.
+const boxesHidden = (): boolean => {
+  const boxes = Array.from(document.querySelectorAll<HTMLElement>('.page-container'));
+  return boxes.length > 0 && boxes.every((box) => box.offsetWidth === 0 || box.offsetHeight === 0);
+};
+
+const record = (kind: PdfEvent['kind'], page: number): void => {
+  events.push({ kind, page, hidden: boxesHidden() });
+};
 const holds = new Map<string, Promise<void>>();
 const holdKey = (point: HoldPoint, page: number) => `${point}:${page}`;
 
@@ -103,7 +116,7 @@ const instrumentRender = (task: RenderTask, page: number): void => {
   const cancelled = { value: false };
   const cancelReal = task.cancel.bind(task);
   task.cancel = (extraDelay?: number) => {
-    events.push({ kind: 'cancel', page });
+    record('cancel', page);
     cancelled.value = true;
     cancelReal(extraDelay);
   };
@@ -115,7 +128,7 @@ const instrumentRender = (task: RenderTask, page: number): void => {
     });
   Object.defineProperty(task, 'promise', { value: promise });
   settledRenders.set(page, promise);
-  promise.then(() => events.push({ kind: 'painted', page }), noop);
+  promise.then(() => { record('painted', page); }, noop);
 };
 
 const isDocumentProto = (proto: unknown): proto is PDFDocumentProxy =>
@@ -145,10 +158,10 @@ const installHooks = async (): Promise<void> => {
 
   const originalGetPage = docProto.getPage;
   docProto.getPage = async function (pageNumber: number) {
-    events.push({ kind: 'getPage', page: pageNumber });
+    record('getPage', pageNumber);
     await holds.get(holdKey('getPage', pageNumber));
     const pdfPage = await originalGetPage.call(this, pageNumber);
-    events.push({ kind: 'gotPage', page: pageNumber });
+    record('gotPage', pageNumber);
     return pdfPage;
   };
 
@@ -156,25 +169,26 @@ const installHooks = async (): Promise<void> => {
   // resumes its caller within microtasks rather than after a worker round trip.
   const originalGetTextContent = pageProto.getTextContent;
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
+    record('getText', this.pageNumber);
     const gate = holds.get(holdKey('getTextContent', this.pageNumber));
     const content = await originalGetTextContent.call(this, params);
-    events.push({ kind: 'textReady', page: this.pageNumber });
+    record('textReady', this.pageNumber);
     await gate;
-    events.push({ kind: 'gotText', page: this.pageNumber });
+    record('gotText', this.pageNumber);
     return content;
   };
 
   const originalRender = pageProto.render;
   pageProto.render = function (params: Parameters<PDFPageProxy['render']>[0]) {
     const task = originalRender.call(this, params);
-    events.push({ kind: 'render', page: this.pageNumber });
+    record('render', this.pageNumber);
     instrumentRender(task, this.pageNumber);
     return task;
   };
 
   const originalCleanup = pageProto.cleanup;
   pageProto.cleanup = function (resetStats?: boolean) {
-    events.push({ kind: 'cleanup', page: this.pageNumber });
+    record('cleanup', this.pageNumber);
     return originalCleanup.call(this, resetStats);
   };
 };
