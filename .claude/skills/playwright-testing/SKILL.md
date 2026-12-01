@@ -78,6 +78,43 @@ Not every guard can be covered. A superseded text-layer run landing last under p
 
 The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettles`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage`, `getTextContent` or `render` — and observes `render`, `cancel`, `painted`, `gotText` and `cleanup` calls without sleeping. A held `getTextContent` runs at once and holds only its result, so release resumes the viewer within microtasks. A held `render` settles only on release and records a `cancel` that arrives meanwhile. `afterRenderSettles(page, fn)` runs `fn` one microtask after the viewer's own reaction to that render settling, which is how a test lands a navigation between two microtasks of the viewer. To wait for the effect of a released call, wait for its event and then a macrotask (`flush`), not a sleep.
 
+## The layout model test
+
+`tests/layoutModel.spec.ts` is a randomized model test (fast-check inside Playwright). It generates sequences of page requests (including out-of-range and non-integer), zoom and container width changes, hide and reveal at the container, `.wrapper` and `.page-container` levels (also in one task or across tasks), consumer rules on the wrapper and canvas, holds and releases of the hooked `getPage` / `getTextContent` / `render`, React page props (also in a transition) and teardown. The whole sequence runs in the page; then everything is released and shown and these must hold:
+
+| Check (`MODEL_SKIP` name) | Invariant |
+| --- | --- |
+| `displayed` | the clamped last request is displayed (its text is in the text layer) and the box is not zero |
+| `bitmap` | the canvas bitmap is the measured box times `devicePixelRatio` within 1px, or the largest one under pdf.js's size cap |
+| `textlayer` | the text layer matches the box size and `--scale-factor` is the box width over the page width |
+| `hidden-work` | no `getPage`, `render` or `getTextContent` call was made while the box measured zero (the harness stamps every event with `hidden`) |
+| `reports` | reported pages have no consecutive duplicates and end with the displayed page |
+| `teardown` | after teardown: no children, no viewer class, no pdf call, no report |
+
+Running it:
+
+```bash
+npx playwright test tests/layoutModel.spec.ts --project=chromium         # fixed seed, 40 runs at 1x, 10 at 2x
+MODEL_SEEDS=20 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts --project=chromium -g 1x   # 2000 sequences
+MODEL_SEED=123 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts -g 1x                       # a different starting seed
+```
+
+`MODEL_SEED` is the first seed (default 20260601), `MODEL_SEEDS` how many consecutive seeds, `MODEL_RUNS` the sequences per seed. Each seed is its own test, named with the seed. `MODEL_SKIP=bitmap,textlayer` drops check groups and `MODEL_OMIT=hide,flicker,css:canvasMaxWidth0` drops action kinds; use them to look past a known failure, and never commit with either set.
+
+Reading a failure: fast-check shrinks to the smallest action list. The `[cause]` lists it, one numbered action per line, then the violated invariants, for example:
+
+```text
+vanilla viewer, initial page undefined
+  1. wait 120ms
+  2. hide container (display:none)
+  3. goToPage(2)
+page 2 is requested but page 1 is displayed
+```
+
+Replay it by hand: `await` nothing between actions that are not separated by a `wait`, since actions in a row run in one task. The counterexample line above the cause also prints the seed and `path`; passing `{ seed, path }` to `fc.assert` replays that exact case. Shrinking is cut off after 100s, so a very long failure may print a longer list than the minimum.
+
+The negative control applies to the model too: removing `rearm()` from `reconcile()` makes it fail with the hide, request, reveal sequence above. When you fix a model failure, keep the fix only if removing it brings the same sequence back.
+
 ## The DOM contract
 
 The specs assert on the same runtime-assigned class names that `styles/styles.css` is keyed to: `.textLayer` (pdf.js's own), `.text-layer`, `.page-container`, `.page-number-input`, `.prev-button`, `.next-button`, `.zoom-select`, and the `#doc-1` / `#doc-1-canvas` ids from the example. **Renaming any of them means updating `base.ts`, `styles.css`, and this spec together** — the compiler cannot see any of these edges.
