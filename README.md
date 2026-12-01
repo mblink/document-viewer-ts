@@ -110,7 +110,7 @@ Both props are optional; a viewer given neither behaves as before.
 | React prop | Type | Meaning |
 | --- | --- | --- |
 | `page` | `number` | 1-based page to show. The viewer jumps to it whenever it changes. |
-| `onPageChange` | `(page: number) => void` | Called with the 1-based page once it is displayed (its text layer is in the DOM) after the first load, the prev/next buttons, the page-number input, arrow keys or a `page` change. A page that was requested but superseded before it rendered, and a redraw of the same page (zoom, resize), are not reported. |
+| `onPageChange` | `(page: number) => void` | Called with the 1-based page once it is displayed (its text layer is in the DOM) after the first load, the prev/next buttons, the page-number input, arrow keys or a `page` change. A page that was requested but superseded before it rendered, and a redraw of the same page (zoom, resize), are not reported. A viewer that is hidden (zero width) when it renders reports its page once it is revealed and laid out. |
 
 ```
 import React, { useState } from 'react'

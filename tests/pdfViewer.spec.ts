@@ -1,8 +1,9 @@
 import type {} from '../example/example.js';
 import { Page, expect, test } from '@playwright/test';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
-type Probe = { reported: number[]; goTo: (page: number) => void };
-type Mount = { update: (props: { page?: number; log: string }) => void; unmount: () => void; viewer: Element };
+type Probe = { reported: number[]; snapshots: string[]; layers: string[]; goTo: (page: number) => void };
+type Mount = { update: (props: { page?: number; log: string }) => void; unmount: () => void };
 
 declare global {
   interface Window {
@@ -10,6 +11,8 @@ declare global {
     probes: Record<string, Probe>;
     mounts: Record<string, Mount>;
     logs: Record<string, number[]>;
+    snaps: Record<string, string[]>;
+    mappedTeardowns: Array<() => void>;
   }
 }
 
@@ -42,6 +45,7 @@ test.describe('pdf viewer', () => {
       window.probes = {};
       window.mounts = {};
       window.logs = {};
+      window.snaps = {};
     });
     // Go to the starting url before each test.
     await page.goto('./viewer.html');
@@ -424,20 +428,55 @@ test.describe('pdf viewer', () => {
 
   test.describe('page api', () => {
     const within = { timeout: 20000 };
+    const squash = (text: string) => text.replace(/\s+/g, '');
 
-    const openVanilla = (page: Page, id: string, initial?: number) =>
-      page.evaluate(({ fixtureUrl, id: probeId, initial: initialPage }) => {
+    // Text of every page, read by pdf.js directly from the fixture rather than
+    // through the viewer under test.
+    const loadPageTexts = async (): Promise<string[]> => {
+      const data = new Uint8Array(await (await fetch(fixture)).arrayBuffer());
+      const doc = await getDocument({ data }).promise;
+      return await Promise.all(Array.from({ length: doc.numPages }, async (_, i) => {
+        const content = await (await doc.getPage(i + 1)).getTextContent();
+        return squash(content.items.map((item) => ('str' in item ? item.str : '')).join(''));
+      }));
+    };
+    let pageTexts: Promise<string[]> | undefined;
+    const expectedText = async (n: number): Promise<string> => (await (pageTexts ??= loadPageTexts()))[n - 1] ?? '';
+
+    const openVanilla = (page: Page, id: string, opts: { initial?: number; jumps?: number[]; hidden?: boolean } = {}) =>
+      page.evaluate(({ fixtureUrl, id: probeId, opts: o }) => {
         const { goToPage, renderDocumentWith, workerSrc } = window.documentViewerHarness;
         const div = document.createElement('div');
         div.className = 'viewer-container';
         div.id = probeId;
         div.setAttribute('data-document-url', fixtureUrl);
-        document.body.appendChild(div);
+        const host = document.createElement('div');
+        host.style.display = o.hidden === true ? 'none' : 'block';
+        host.appendChild(div);
+        document.body.appendChild(host);
         const reported: number[] = [];
-        renderDocumentWith(workerSrc, { page: initialPage, onPageChange: (p) => { reported.push(p); } })(div);
-        window.probes[probeId] = { reported, goTo: goToPage(div) };
-        return div.querySelector('input.page-number-input') === null;
-      }, { fixtureUrl: fixture, id, initial });
+        const snapshots: string[] = [];
+        const layers: string[] = [];
+        new MutationObserver((records) => {
+          records.forEach((r) => {
+            r.addedNodes.forEach((n) => {
+              if (n instanceof Element && n.classList.contains('textLayer')) layers.push(n.textContent);
+            });
+          });
+        }).observe(div, { childList: true, subtree: true });
+        renderDocumentWith(workerSrc, {
+          page: o.initial,
+          onPageChange: (p) => {
+            reported.push(p);
+            snapshots.push(div.querySelector('.text-layer')?.textContent ?? '');
+          },
+        })(div);
+        const goTo = goToPage(div);
+        window.probes[probeId] = { reported, snapshots, layers, goTo };
+        const loading = div.querySelector('input.page-number-input') === null;
+        (o.jumps ?? []).forEach(goTo);
+        return loading;
+      }, { fixtureUrl: fixture, id, opts });
 
     const jump = (page: Page, id: string, target: number) =>
       page.evaluate(({ id: probeId, target: n }) => { window.probes[probeId]?.goTo(n); }, { id, target });
@@ -448,46 +487,47 @@ test.describe('pdf viewer', () => {
     const expectReported = (page: Page, id: string, pages: number[]) =>
       expect.poll(() => reportedOf(page, id), within).toEqual(pages);
 
-    const textOf = (page: Page, id: string) => page.locator(`#${id} .text-layer`).innerText();
+    const expectText = async (page: Page, id: string, n: number) => {
+      const expected = await expectedText(n);
+      expect(expected.length).toBeGreaterThan(0);
+      await expect.poll(async () => squash((await page.locator(`#${id} .text-layer`).textContent()) ?? ''), within)
+        .toBe(expected);
+    };
 
-    const expectText = (page: Page, id: string, expected: string) =>
-      expect.poll(() => textOf(page, id), within).toBe(expected);
+    // The text the viewer held at the instant each report was made.
+    const expectSnapshots = async (page: Page, id: string, pages: number[]) => {
+      const snapshots = await page.evaluate((probeId) => window.probes[probeId]?.snapshots.slice() ?? [], id);
+      expect(snapshots.map(squash)).toEqual(await Promise.all(pages.map(expectedText)));
+    };
 
     const numPagesOf = async (page: Page, id: string) =>
       Number(await page.locator(`#${id} .page-number > div:last-child`).textContent());
 
-    // Each page's text, read from a viewer opened on that page, so a viewer that
-    // renders the wrong page for a request cannot match.
-    const pageTexts = async (page: Page, pages: number[]) => {
-      await Promise.all(pages.map((n) => openVanilla(page, `ref-${n}`, n)));
-      await Promise.all(pages.map((n) => expectReported(page, `ref-${n}`, [n])));
-      const texts = await Promise.all(pages.map((n) => textOf(page, `ref-${n}`)));
-      expect(new Set(texts).size).toBe(pages.length);
-      expect(texts.every((t) => t.length > 0)).toBe(true);
-      return (n: number): string => texts[pages.indexOf(n)] ?? '';
-    };
+    type ReactProps = { page?: number; log: string };
 
-    const mountReact = (page: Page, id: string, props: { page?: number; log: string }) =>
+    const mountReact = (page: Page, id: string, props: ReactProps) =>
       page.evaluate(({ fixtureUrl, id: mountId, props: first }) => {
         const { mountViewer, workerSrc } = window.documentViewerHarness;
         const host = document.createElement('div');
         document.body.appendChild(host);
-        const toProps = (p: { page?: number; log: string }) => ({
+        const toProps = (p: ReactProps) => ({
           documentId: mountId,
           documentUrl: fixtureUrl,
           workerSrc,
           page: p.page,
-          onPageChange: (n: number) => { (window.logs[p.log] ??= []).push(n); },
+          onPageChange: (n: number) => {
+            (window.logs[p.log] ??= []).push(n);
+            (window.snaps[p.log] ??= []).push(document.getElementById(mountId)?.querySelector('.text-layer')?.textContent ?? '');
+          },
         });
         const mounted = mountViewer(host, toProps(first));
         window.mounts[mountId] = {
           update: (p) => { mounted.update(toProps(p)); },
           unmount: mounted.unmount,
-          viewer: host,
         };
       }, { fixtureUrl: fixture, id, props });
 
-    const updateReact = (page: Page, id: string, props: { page?: number; log: string }) =>
+    const updateReact = (page: Page, id: string, props: ReactProps) =>
       page.evaluate(({ id: mountId, props: next }) => { window.mounts[mountId]?.update(next); }, { id, props });
 
     const logOf = (page: Page, log: string) =>
@@ -496,98 +536,100 @@ test.describe('pdf viewer', () => {
     const expectLog = (page: Page, log: string, pages: number[]) =>
       expect.poll(() => logOf(page, log), within).toEqual(pages);
 
+    test('the fixture pages have distinct text', async () => {
+      const texts = await Promise.all([1, 2, 3, 4, 5, 6, 7].map(expectedText));
+      expect(new Set(texts).size).toBe(texts.length);
+      expect(texts.every((t) => t.length > 0)).toBe(true);
+    });
+
     test('opens on the page option and reports it once the page is displayed', async ({ page }) => {
-      const loading = await openVanilla(page, 'p1', 4);
-      expect(loading).toBe(true);
+      expect(await openVanilla(page, 'p1', { initial: 4 })).toBe(true);
       await expectReported(page, 'p1', [4]);
-      const text = await pageTexts(page, [1, 4]);
-      await expectText(page, 'p1', text(4));
+      await expectText(page, 'p1', 4);
+      await expectSnapshots(page, 'p1', [4]);
     });
 
     test('jumps on goToPage, and neither a repeat nor a same-page redraw is reported again', async ({ page }) => {
       await openVanilla(page, 'p2');
       await expectReported(page, 'p2', [1]);
-      const text = await pageTexts(page, [1, 3, 5]);
-      await expectText(page, 'p2', text(1));
+      await expectText(page, 'p2', 1);
 
       await jump(page, 'p2', 3);
       await expectReported(page, 'p2', [1, 3]);
-      await expectText(page, 'p2', text(3));
+      await expectText(page, 'p2', 3);
       await jump(page, 'p2', 3);
 
       const layer = page.locator('#p2 .text-layer > .textLayer');
       await layer.evaluate((el) => { el.setAttribute('data-stale', ''); });
       await page.locator('#p2 .zoom-select').selectOption('100');
       await expect(page.locator('#p2 .text-layer > .textLayer[data-stale]')).toHaveCount(0, within);
-      await expectText(page, 'p2', text(3));
+      await expectText(page, 'p2', 3);
 
       await jump(page, 'p2', 5);
       await expectReported(page, 'p2', [1, 3, 5]);
-      await expectText(page, 'p2', text(5));
+      await expectText(page, 'p2', 5);
+      await expectSnapshots(page, 'p2', [1, 3, 5]);
     });
 
     test('reports pages reached through the controls', async ({ page }) => {
       await openVanilla(page, 'p3');
       await expectReported(page, 'p3', [1]);
-      const text = await pageTexts(page, [1, 2, 7]);
 
       await page.locator('#p3 .next-button').click();
       await expectReported(page, 'p3', [1, 2]);
-      await expectText(page, 'p3', text(2));
+      await expectText(page, 'p3', 2);
 
       const input = page.locator('#p3 input.page-number-input');
       await input.fill('7');
       await input.blur();
       await expectReported(page, 'p3', [1, 2, 7]);
-      await expectText(page, 'p3', text(7));
+      await expectText(page, 'p3', 7);
+      await expectSnapshots(page, 'p3', [1, 2, 7]);
     });
 
     test('clamps out-of-range pages to the first and last page', async ({ page }) => {
-      await openVanilla(page, 'p4', 4);
+      await openVanilla(page, 'p4', { initial: 4 });
       await expectReported(page, 'p4', [4]);
       const last = await numPagesOf(page, 'p4');
       expect(last).toBeGreaterThan(4);
-      const text = await pageTexts(page, [1, 4, last]);
 
       await jump(page, 'p4', 0);
       await expectReported(page, 'p4', [4, 1]);
-      await expectText(page, 'p4', text(1));
+      await expectText(page, 'p4', 1);
       await jump(page, 'p4', 4);
       await expectReported(page, 'p4', [4, 1, 4]);
       await jump(page, 'p4', -5);
       await expectReported(page, 'p4', [4, 1, 4, 1]);
-      await expectText(page, 'p4', text(1));
+      await expectText(page, 'p4', 1);
       await jump(page, 'p4', 100000);
       await expectReported(page, 'p4', [4, 1, 4, 1, last]);
-      await expectText(page, 'p4', text(last));
+      await expectText(page, 'p4', last);
 
-      await openVanilla(page, 'p4-initial', 100000);
+      await openVanilla(page, 'p4-initial', { initial: 100000 });
       await expectReported(page, 'p4-initial', [last]);
-      await expectText(page, 'p4-initial', text(last));
+      await expectText(page, 'p4-initial', last);
     });
 
-    test('ignores jumps to non-integer pages', async ({ page }) => {
-      await openVanilla(page, 'p5');
-      await expectReported(page, 'p5', [1]);
-      const text = await pageTexts(page, [1, 2, 3]);
-      await jump(page, 'p5', 2);
-      await expectReported(page, 'p5', [1, 2]);
-      await jump(page, 'p5', 2.5);
-      await jump(page, 'p5', Number.NaN);
-      await jump(page, 'p5', Number.POSITIVE_INFINITY);
+    test('ignores jumps to non-integer pages without moving the selected page', async ({ page }) => {
+      await openVanilla(page, 'p5', { initial: 4 });
+      await expectReported(page, 'p5', [4]);
+
+      // Neither truncating nor rounding any of these lands on page 4.
+      const selected = await page.evaluate(() => [6.4, 1.6, Number.NaN, Number.POSITIVE_INFINITY].map((target) => {
+        window.probes.p5?.goTo(target);
+        return document.querySelector<HTMLInputElement>('#p5 input.page-number-input')?.value;
+      }));
+      expect(selected).toEqual(['4', '4', '4', '4']);
+
       await jump(page, 'p5', 3);
-      await expectReported(page, 'p5', [1, 2, 3]);
-      await expectText(page, 'p5', text(3));
+      await expectReported(page, 'p5', [4, 3]);
+      await expectText(page, 'p5', 3);
     });
 
     test('a non-integer jump while loading keeps the earlier pending page', async ({ page }) => {
-      const loading = await openVanilla(page, 'p6', 4);
-      expect(loading).toBe(true);
-      await jump(page, 'p6', 2.5);
-      await jump(page, 'p6', Number.NaN);
+      expect(await openVanilla(page, 'p6', { initial: 4, jumps: [2.5, Number.NaN] })).toBe(true);
       await expectReported(page, 'p6', [4]);
-      const text = await pageTexts(page, [1, 4]);
-      await expectText(page, 'p6', text(4));
+      await expectText(page, 'p6', 4);
     });
 
     test('a request superseded before it renders is never reported', async ({ page }) => {
@@ -601,8 +643,38 @@ test.describe('pdf viewer', () => {
       await expectReported(page, 'p7', [1, 3]);
     });
 
-    test('the curried renderer still maps over a list of containers', async ({ page }) => {
-      const teardowns = await page.evaluate(({ fixtureUrl }) => {
+    test('a request superseded while its page is loading is never painted', async ({ page }) => {
+      await openVanilla(page, 'p8');
+      await expectReported(page, 'p8', [1]);
+      await page.evaluate(async () => {
+        window.probes.p8?.goTo(2);
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        window.probes.p8?.goTo(3);
+      });
+      await expectReported(page, 'p8', [1, 3]);
+      await expectText(page, 'p8', 3);
+      const layers = (await page.evaluate(() => window.probes.p8?.layers.slice() ?? [])).map(squash);
+      expect(layers).not.toContain(await expectedText(2));
+    });
+
+    test('a viewer hidden when it renders reports its page once revealed', async ({ page }) => {
+      await openVanilla(page, 'p9', { hidden: true });
+      await expect(page.locator('#p9 input.page-number-input')).toBeAttached(within);
+      await expect(page.locator('#p9 canvas')).toBeAttached(within);
+      await page.waitForTimeout(1000);
+      expect(await reportedOf(page, 'p9')).toEqual([]);
+
+      await page.evaluate(() => {
+        const host = document.getElementById('p9')?.parentElement;
+        if (host) host.style.display = 'block';
+      });
+      await expectReported(page, 'p9', [1]);
+      await expectText(page, 'p9', 1);
+      await expectSnapshots(page, 'p9', [1]);
+    });
+
+    test('the curried renderer maps over a list of containers and each teardown works', async ({ page }) => {
+      const count = await page.evaluate(({ fixtureUrl }) => {
         const { renderDocument, workerSrc } = window.documentViewerHarness;
         const divs = [0, 1].map((i) => {
           const div = document.createElement('div');
@@ -612,42 +684,52 @@ test.describe('pdf viewer', () => {
           document.body.appendChild(div);
           return div;
         });
-        return divs.map(renderDocument(workerSrc)).length;
+        window.mappedTeardowns = divs.map(renderDocument(workerSrc));
+        return window.mappedTeardowns.length;
       }, { fixtureUrl: fixture });
-      expect(teardowns).toBe(2);
+      expect(count).toBe(2);
+      await expect(page.locator('#mapped-0 .textLayer')).toBeAttached(within);
       await expect(page.locator('#mapped-1 .textLayer')).toBeAttached(within);
+
+      await page.evaluate(() => { window.mappedTeardowns.forEach((teardown) => { teardown(); }); });
+      await expect(page.locator('#mapped-0 > *')).toHaveCount(0);
+      await expect(page.locator('#mapped-1 > *')).toHaveCount(0);
+      await expect(page.locator('#mapped-0')).not.toHaveClass(/document-viewer-ts/);
+      await expect(page.locator('#mapped-1')).not.toHaveClass(/document-viewer-ts/);
     });
 
     test('react: a page prop change after load jumps the viewer', async ({ page }) => {
       await mountReact(page, 'r1', { page: 3, log: 'r1' });
       await expectLog(page, 'r1', [3]);
-      const text = await pageTexts(page, [3, 5]);
-      await expectText(page, 'r1', text(3));
+      await expectText(page, 'r1', 3);
       await updateReact(page, 'r1', { page: 5, log: 'r1' });
       await expectLog(page, 'r1', [3, 5]);
-      await expectText(page, 'r1', text(5));
+      await expectText(page, 'r1', 5);
+      const snaps = await page.evaluate(() => (window.snaps.r1 ?? []).slice());
+      expect(snaps.map(squash)).toEqual(await Promise.all([3, 5].map(expectedText)));
     });
 
     test('react: a page prop changed while loading wins, and a non-integer one is ignored', async ({ page }) => {
       let release: () => void = () => undefined;
       const gate = new Promise<void>((resolve) => { release = resolve; });
+      let requested: () => void = () => undefined;
+      const requestSeen = new Promise<void>((resolve) => { requested = resolve; });
       await page.route(fixture, async (route) => {
+        requested();
         await gate;
         await route.continue();
       });
 
       await mountReact(page, 'r2', { page: 2, log: 'r2' });
+      await requestSeen;
       await updateReact(page, 'r2', { page: 4, log: 'r2' });
-      await page.waitForTimeout(200);
       await updateReact(page, 'r2', { page: 2.5, log: 'r2' });
-      await page.waitForTimeout(200);
       expect(await page.locator('#r2 input.page-number-input').count()).toBe(0);
       expect(await logOf(page, 'r2')).toEqual([]);
 
       release();
       await expectLog(page, 'r2', [4]);
-      const text = await pageTexts(page, [2, 4]);
-      await expectText(page, 'r2', text(4));
+      await expectText(page, 'r2', 4);
     });
 
     test('react: a replaced onPageChange receives later reports', async ({ page }) => {
@@ -663,17 +745,21 @@ test.describe('pdf viewer', () => {
       page.on('pageerror', (e) => errors.push(String(e)));
       await mountReact(page, 'r4', { page: 2, log: 'r4' });
       await expectLog(page, 'r4', [2]);
-      const state = await page.evaluate(async () => {
+      const state = await page.evaluate(() => {
         const mount = window.mounts.r4;
         const viewer = document.getElementById('r4');
-        if (mount === undefined || viewer === null) return null;
+        const input = viewer?.querySelector<HTMLInputElement>('input.page-number-input');
+        if (mount === undefined || !viewer || !input) return null;
         mount.unmount();
-        await window.wait(100);
         window.documentViewerHarness.goToPage(viewer)(3);
-        await window.wait(1500);
-        return { children: viewer.children.length, rendered: viewer.classList.contains('document-viewer-ts') };
+        return {
+          detachedInput: input.value,
+          children: viewer.children.length,
+          rendered: viewer.classList.contains('document-viewer-ts'),
+        };
       });
-      expect(state).toEqual({ children: 0, rendered: false });
+      expect(state).toEqual({ detachedInput: '2', children: 0, rendered: false });
+      await settle(page);
       expect(await logOf(page, 'r4')).toEqual([2]);
       expect(errors).toEqual([]);
     });

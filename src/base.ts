@@ -63,6 +63,7 @@ export const goToPage = (containerDiv: Element) => (page: number): void => {
 };
 
 type CurrentPage = {
+  pageNumber: number;
   textContent: TextContent;
   pdfPage: PDFPageProxy;
   viewport: PageViewport;
@@ -81,7 +82,7 @@ const scaleTextLayer = async (
   renderScale: number,
   slot: LayerSlot,
   isStillCurrent: () => boolean,
-) => {
+): Promise<boolean> => {
   const textLayerFragment = document.createElement('div');
   textLayerFragment.className = 'textLayer';
   // renderScale is the scale the viewport was actually built at, so this
@@ -100,8 +101,9 @@ const scaleTextLayer = async (
   await layer.render();
   // A superseded run must not touch the DOM: two concurrent runs that both
   // cleared and refilled the layer are what garbled it on resize.
-  if (!isStillCurrent()) return;
+  if (!isStillCurrent()) return false;
   textLayerDiv.replaceChildren(textLayerFragment);
+  return true;
 };
 
 const createLoadingIndicator = () => {
@@ -190,7 +192,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     // overshoots wherever .wrapper reserves a classic scrollbar.
     // A container that is not laid out gives a zero-width canvas, and the
     // text-layer scale below divides by it.
-    if (canvas.offsetWidth === 0 || page.viewport.width === 0) return Promise.resolve();
+    if (canvas.offsetWidth === 0 || page.viewport.width === 0) return Promise.resolve(false);
     (containerDiv as HTMLElement).style
       .setProperty('--scale-factor', `${canvas.offsetWidth / page.originalPageWidth}`);
     textLayerGeneration += 1;
@@ -216,6 +218,15 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   let resizeFrame = 0;
   let rerenderQueued = false;
   let rerender: (() => void) | null = null;
+  let reportedPage: number | null = null;
+  // Reported once the page's text layer is attached, so a viewer that was
+  // hidden when it rendered reports on reveal; a page a later request has
+  // superseded is never reported.
+  const report = (page: number) => {
+    if (signal.aborted || page !== requestedPage || reportedPage === page) return;
+    reportedPage = page;
+    options.onPageChange?.(page);
+  };
   const onResize = () => {
     const width = (containerDiv as HTMLElement).clientWidth;
     // A width that did not change cannot move the text layer, and rebuilding it
@@ -235,7 +246,8 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
         return;
       }
       rerenderQueued = false;
-      refreshTextLayer(currentPage).catch(noop);
+      const shown = currentPage;
+      refreshTextLayer(shown).then((attached) => { if (attached) report(shown.pageNumber); }).catch(noop);
     });
   };
   const observer = new ResizeObserver(onResize);
@@ -312,10 +324,10 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       controlsDiv.appendChild(zoomSelect);
       wrapperDiv.appendChild(canvasContainer);
 
-      let reportedPage: number | null = null;
-
       const renderPage = async (page: number) => {
         const pdfPage = await upTo(pdfDocument.getPage(page));
+        // A request made while the page was loading has already replaced this one.
+        if (page !== requestedPage) return;
         const originalPageWidth = Number(pdfPage.view[2]) - Number(pdfPage.view[0]) || defaultPageWidth;
         const renderScale = fittedScale(pdfPage, getZoomVal(originalPageWidth));
         const viewport = pdfPage.getViewport({ scale: renderScale });
@@ -330,19 +342,15 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
           if (currentRenderTask === task) currentRenderTask = null;
         }
         const textContent = await upTo(pdfPage.getTextContent());
+        if (page !== requestedPage) return;
         const previous = currentPage;
-        currentPage = { textContent, pdfPage, viewport, originalPageWidth, renderScale };
-        await refreshTextLayer(currentPage);
+        currentPage = { pageNumber: page, textContent, pdfPage, viewport, originalPageWidth, renderScale };
+        const attached = await refreshTextLayer(currentPage);
         // pdf.js caches every page it hands out; without this a long official
         // statement retains the operator list and decoded images of every page
         // the reader visited.
         if (previous !== null && previous.pdfPage !== pdfPage) previous.pdfPage.cleanup();
-        // Reported once the page and its text layer are in the DOM, and only if
-        // no later request has already superseded it.
-        if (!signal.aborted && page === requestedPage && reportedPage !== page) {
-          reportedPage = page;
-          options.onPageChange?.(page);
-        }
+        if (attached) report(page);
       };
 
       const clamp = clampPage(pdfDocument.numPages);
