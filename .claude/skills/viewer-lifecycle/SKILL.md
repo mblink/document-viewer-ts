@@ -1,6 +1,6 @@
 ---
 name: viewer-lifecycle
-description: The resource and cancellation rules in src/base.ts — the one-canvas-one-render invariant, superseded renders, text-layer generations, teardown, and pdf.js asset wiring. Use for any change to rendering, navigation, zoom, resize, teardown, or the React wrapper.
+description: The resource and cancellation rules in src/base.ts — the one-canvas-one-render invariant, superseded renders, the reconcile step, teardown, and pdf.js asset wiring. Use for any change to rendering, navigation, zoom, resize, teardown, or the React wrapper.
 ---
 
 # Viewer Lifecycle
@@ -22,17 +22,19 @@ These are the properties that must hold. The mechanism enforcing them may change
 
 | Invariant | Mechanism |
 | --- | --- |
-| 1, 2 | A single render-task slot plus a promise chain that serializes callers. `displayPage` cancels the in-flight task **synchronously** so the next link can claim the canvas |
-| 2, 6 | `requestedPage` records the latest request; a chain link whose page is stale drops out instead of rendering |
-| 2 | `textLayerGeneration` — each text-layer run captures a generation and only writes to the DOM if it is still the newest |
-| 3 | `isCancelled`, checked in the chain's `catch` — covers both `RenderingCancelledException` and the `AbortError` raised by `signal.throwIfAborted()` |
+| 1 | `canvasFree` — a render waits for the previous render task to settle before it paints, so a cancelled task has released the canvas first |
+| 2, 6 | One `state` record (`requested`, `shown`, `flight`, `reported`) and one `reconcile()` run after every event. A page request, resize or zoom replaces the `flight`; a render checks `isCurrent()` after every await and a superseded one never paints |
+| 2 | The text layer is built detached and attached only while its flight `isCurrent()` |
+| 2 | `sweep()` — every page object a flight fetched is released as soon as it is neither `shown` nor in the current `flight`, painted or not |
+| 3 | `isCancelled`, plus `!isCurrent()`, checked in the flight's `catch` — covers `RenderingCancelledException`, a superseded flight and teardown |
 | 4 | An `AbortController`. `destroy()` is just `controller.abort()`; each resource registers its own release on the signal, and every listener is added with `{ signal }` so the DOM removes it |
 | 5 | A module-level `WeakMap` of container → teardown. A teardown that is no longer the map's entry returns immediately — it belongs to a render that was already released, and re-running it would blank the live one |
 | 5 | A module-level `WeakMap` of container → teardown; the previous teardown runs before a re-render |
 
 Two details that look like style but are load-bearing:
 
-- **The cancel in `displayPage` is synchronous, before the chain link is queued.** Cancelling inside the `.then` is too late — the canvas is still held when the next render tries to claim it.
+- **`cancelFlight()` runs synchronously inside `reconcile()`, before the replacement flight starts.** The cancelled flight's render task is cancelled and its pages swept at once; the replacement then waits on `canvasFree`.
+- **A viewer with no width renders nothing.** `reconcile()` returns when the container is hidden and a flight that finds zero width after its `getPage` ends without painting; the reveal's resize event is what renders it. Nothing may mark a page `shown` unless its canvas and text layer are both attached.
 - **The text layer is rebuilt into a detached fragment and swapped in.** Two concurrent runs that each cleared and refilled the live container is what garbled it on resize. Build detached, check you are still current, then `replaceChildren`.
 
 ## The rules you must follow
@@ -47,7 +49,7 @@ Two details that look like style but are load-bearing:
   That leaves `throwIfAborted` at one site and makes the guarded form the shorter one to write, so a bare `await` in a render path reads as obviously wrong rather than looking identical to a correct one. A throw also unwinds into the funnel that already handles cancellation, where an early `return` silently skips the rest of the function. Nothing in TypeScript can *reject* a bare `await` — this is the strongest available substitute.
 - **An abort is not identifiable from the error alone.** pdf.js rejects in-flight work with a plain `Error` (`"Loading aborted"`) when the loading task is destroyed, so the funnel has to consult the signal directly — `ignorable = signal.aborted || isCancelled(err)`. Do not widen `isCancelled` to match `AbortError` by name instead: that swallows aborts the viewer did not cause (a service worker, a bfcache restore) and leaves the spinner up with no error shown.
 - **Register listeners with `{ signal }`, never bare.** The listeners on `containerDiv` are the dangerous ones — that element is owned by the *caller* and outlives the viewer, so a bare listener retains the whole dead closure (document proxy, canvas backing store, text content) for the life of the page.
-- **One `ResizeObserver` on the container per viewer, not a window listener per page view.** A window listener never fires when a tab, accordion or modal reveals the container, which leaves it stuck at a 0x0 canvas. Observe once, read a mutable current-page slot, and ignore unchanged or zero widths.
+- **One `ResizeObserver` on the container per viewer, not a window listener per page view.** A window listener never fires when a tab, accordion or modal reveals the container, which leaves it stuck at a 0x0 canvas. Observe once and call `reconcile()`, which ignores zero widths and does nothing when the page, width and zoom on screen already match.
 - **Never fire a render without handling its rejection.** `@typescript-eslint/no-floating-promises` is an **error** here specifically because a discarded render promise is what let the canvas race go unnoticed. Use `void` only where the promise carries its own `.catch`.
 - **Teardown is idempotent and must be safe to call at any point** — before load completes, mid-render, twice in a row.
 - **The React effect must tear down and clear the container.** Its dependency array includes `workerSrc`, `documentUrl` and `documentId`: changing any of them is a *different document*, so the old one must be destroyed, not reused.

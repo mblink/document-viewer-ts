@@ -19,7 +19,7 @@ This repo has **no fp-ts, no io-ts, no codecs** — the tools are plain TypeScri
 
 ## Why this matters more here than the file count suggests
 
-`base.ts` coordinates a set of mutable slots — the in-flight task, the current page, the lifecycle flag, the generation counter — that are only correct *in combination*. Nothing in the current types says which combinations are legal, so the invariants live in `viewer-lifecycle` as prose and in guards you have to remember to write. **Every guard you must remember is a bug waiting for the one place you forget.**
+`base.ts` coordinates a set of mutable slots — the requested page, the page on screen, the in-flight render, the last reported page — that are only correct *in combination*. Nothing in the current types says which combinations are legal, so the invariants live in `viewer-lifecycle` as prose and in guards you have to remember to write. **Every guard you must remember is a bug waiting for the one place you forget.**
 
 That is exactly the pressure CDD relieves.
 

@@ -2,7 +2,9 @@ import type {} from '../example/example.js';
 import { Page, expect, test } from '@playwright/test';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
-type Probe = { reported: number[]; snapshots: string[]; layers: string[]; goTo: (page: number) => void };
+type Probe = { reported: number[]; snapshots: string[]; layers: string[]; goTo: (page: number) => void; teardown: () => void };
+type EventKind = 'getPage' | 'gotPage' | 'gotText' | 'render' | 'painted' | 'cleanup';
+type HoldPoint = 'getPage' | 'getTextContent';
 type Mount = { update: (props: { page?: number; log: string }) => void; unmount: () => void };
 
 declare global {
@@ -13,6 +15,7 @@ declare global {
     logs: Record<string, number[]>;
     snaps: Record<string, string[]>;
     mappedTeardowns: Array<() => void>;
+    releases: Record<string, () => void>;
   }
 }
 
@@ -46,6 +49,7 @@ test.describe('pdf viewer', () => {
       window.mounts = {};
       window.logs = {};
       window.snaps = {};
+      window.releases = {};
     });
     // Go to the starting url before each test.
     await page.goto('./viewer.html');
@@ -464,7 +468,7 @@ test.describe('pdf viewer', () => {
             });
           });
         }).observe(div, { childList: true, subtree: true });
-        renderDocumentWith(workerSrc, {
+        const teardown = renderDocumentWith(workerSrc, {
           page: o.initial,
           onPageChange: (p) => {
             reported.push(p);
@@ -472,7 +476,7 @@ test.describe('pdf viewer', () => {
           },
         })(div);
         const goTo = goToPage(div);
-        window.probes[probeId] = { reported, snapshots, layers, goTo };
+        window.probes[probeId] = { reported, snapshots, layers, goTo, teardown };
         const loading = div.querySelector('input.page-number-input') === null;
         (o.jumps ?? []).forEach(goTo);
         return loading;
@@ -643,34 +647,217 @@ test.describe('pdf viewer', () => {
       await expectReported(page, 'p7', [1, 3]);
     });
 
-    test('a request superseded while its page is loading is never painted', async ({ page }) => {
-      await openVanilla(page, 'p8');
-      await expectReported(page, 'p8', [1]);
-      await page.evaluate(async () => {
-        window.probes.p8?.goTo(2);
-        await new Promise((resolve) => { setTimeout(resolve, 0); });
-        window.probes.p8?.goTo(3);
+    test.describe('against hooked pdf.js', () => {
+      test.beforeEach(async ({ page }) => {
+        await page.goto('./harness.html');
+        await page.evaluate(() => window.documentViewerHarness.hooksReady);
       });
-      await expectReported(page, 'p8', [1, 3]);
-      await expectText(page, 'p8', 3);
-      const layers = (await page.evaluate(() => window.probes.p8?.layers.slice() ?? [])).map(squash);
-      expect(layers).not.toContain(await expectedText(2));
-    });
 
-    test('a viewer hidden when it renders reports its page once revealed', async ({ page }) => {
-      await openVanilla(page, 'p9', { hidden: true });
-      await expect(page.locator('#p9 input.page-number-input')).toBeAttached(within);
-      await expect(page.locator('#p9 canvas')).toBeAttached(within);
-      await page.waitForTimeout(1000);
-      expect(await reportedOf(page, 'p9')).toEqual([]);
+      const holdAt = (page: Page, point: HoldPoint, n: number) =>
+        page.evaluate(({ point: p, n: target }) => {
+          window.releases[`${p}:${target}`] = window.documentViewerHarness.hold(p, target);
+        }, { point, n });
 
-      await page.evaluate(() => {
-        const host = document.getElementById('p9')?.parentElement;
-        if (host) host.style.display = 'block';
+      const releaseAt = (page: Page, point: HoldPoint, n: number) =>
+        page.evaluate(({ point: p, n: target }) => { window.releases[`${p}:${target}`]?.(); }, { point, n });
+
+      const eventsOf = (page: Page, kind: EventKind) =>
+        page.evaluate((k) => window.documentViewerHarness.pdfEvents().filter((e) => e.kind === k).map((e) => e.page), kind);
+
+      const expectEvent = (page: Page, kind: EventKind, n: number) =>
+        expect.poll(() => eventsOf(page, kind), within).toContain(n);
+
+      // Continuations of a released pdf.js call are microtasks, which a
+      // macrotask turn flushes.
+      const flush = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => { setTimeout(resolve, 0); }));
+
+      const nextFrames = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => { requestAnimationFrame(() => { resolve(); }); });
+      }));
+
+      const setShown = (page: Page, id: string, shown: boolean) =>
+        page.evaluate(({ id: probeId, shown: visible }) => {
+          const host = document.getElementById(probeId)?.parentElement;
+          if (host) host.style.display = visible ? 'block' : 'none';
+        }, { id, shown });
+
+      const layersOf = async (page: Page, id: string) =>
+        (await page.evaluate((probeId) => window.probes[probeId]?.layers.slice() ?? [], id)).map(squash);
+
+      test('a request superseded while its page is loading is never painted', async ({ page }) => {
+        await openVanilla(page, 'p8');
+        await expectReported(page, 'p8', [1]);
+        await holdAt(page, 'getPage', 2);
+        await jump(page, 'p8', 2);
+        await expectEvent(page, 'getPage', 2);
+        expect(await eventsOf(page, 'gotPage')).not.toContain(2);
+
+        await jump(page, 'p8', 3);
+        await expectReported(page, 'p8', [1, 3]);
+        await expectText(page, 'p8', 3);
+
+        await releaseAt(page, 'getPage', 2);
+        await expectEvent(page, 'gotPage', 2);
+        await flush(page);
+        expect(await eventsOf(page, 'render')).not.toContain(2);
+        expect(await layersOf(page, 'p8')).not.toContain(await expectedText(2));
+        expect(await reportedOf(page, 'p8')).toEqual([1, 3]);
+        await expectText(page, 'p8', 3);
       });
-      await expectReported(page, 'p9', [1]);
-      await expectText(page, 'p9', 1);
-      await expectSnapshots(page, 'p9', [1]);
+
+      test('a page painted and then superseded is released and never displayed or reported', async ({ page }) => {
+        await openVanilla(page, 'p10');
+        await expectReported(page, 'p10', [1]);
+        await holdAt(page, 'getTextContent', 2);
+        await jump(page, 'p10', 2);
+        await expectEvent(page, 'painted', 2);
+        expect(await eventsOf(page, 'cleanup')).not.toContain(2);
+
+        await holdAt(page, 'getPage', 3);
+        await jump(page, 'p10', 3);
+        expect(await eventsOf(page, 'cleanup')).toContain(2);
+
+        await releaseAt(page, 'getPage', 3);
+        await releaseAt(page, 'getTextContent', 2);
+        await expectEvent(page, 'gotText', 2);
+        await expectReported(page, 'p10', [1, 3]);
+        await expectText(page, 'p10', 3);
+        expect(await layersOf(page, 'p10')).not.toContain(await expectedText(2));
+        expect(await eventsOf(page, 'cleanup')).not.toContain(3);
+      });
+
+      test('a page is released when navigation replaces it, never while it is displayed', async ({ page }) => {
+        await openVanilla(page, 'p11');
+        await expectReported(page, 'p11', [1]);
+        expect(await eventsOf(page, 'cleanup')).toEqual([]);
+
+        await jump(page, 'p11', 3);
+        await expectReported(page, 'p11', [1, 3]);
+        await expectText(page, 'p11', 3);
+        expect(await eventsOf(page, 'cleanup')).toEqual([1]);
+
+        await page.locator('#p11 .zoom-select').selectOption('100');
+        await expectEvent(page, 'painted', 3);
+        await expect.poll(async () => (await eventsOf(page, 'painted')).length, within).toBe(3);
+        await expectText(page, 'p11', 3);
+        expect(await eventsOf(page, 'cleanup')).toEqual([1]);
+      });
+
+      test('a viewer hidden when it renders renders nothing until it is revealed', async ({ page }) => {
+        await openVanilla(page, 'p9', { hidden: true });
+        await expect(page.locator('#p9 input.page-number-input')).toBeAttached(within);
+        expect(await page.locator('#p9 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1)).toBe(0);
+        expect(await eventsOf(page, 'getPage')).toEqual([]);
+        expect(await eventsOf(page, 'render')).toEqual([]);
+        expect(await reportedOf(page, 'p9')).toEqual([]);
+
+        await setShown(page, 'p9', true);
+        await expectReported(page, 'p9', [1]);
+        await expectText(page, 'p9', 1);
+        await expectSnapshots(page, 'p9', [1]);
+      });
+
+      test('a viewer hidden while its page loads renders once it is revealed', async ({ page }) => {
+        await holdAt(page, 'getPage', 1);
+        await openVanilla(page, 'p12');
+        await expectEvent(page, 'getPage', 1);
+        await setShown(page, 'p12', false);
+        await releaseAt(page, 'getPage', 1);
+        await expectEvent(page, 'gotPage', 1);
+        await flush(page);
+        expect(await eventsOf(page, 'render')).toEqual([]);
+        expect(await reportedOf(page, 'p12')).toEqual([]);
+
+        await setShown(page, 'p12', true);
+        await expectReported(page, 'p12', [1]);
+        await expectText(page, 'p12', 1);
+        expect(await eventsOf(page, 'render')).toEqual([1]);
+      });
+
+      test('a viewer revealed while its text is being extracted displays and reports its page', async ({ page }) => {
+        await holdAt(page, 'getTextContent', 1);
+        await openVanilla(page, 'p13');
+        await expectEvent(page, 'painted', 1);
+        await setShown(page, 'p13', false);
+        await releaseAt(page, 'getTextContent', 1);
+        await expectEvent(page, 'gotText', 1);
+        await flush(page);
+        expect(await reportedOf(page, 'p13')).toEqual([]);
+
+        await setShown(page, 'p13', true);
+        await expectReported(page, 'p13', [1]);
+        await expectText(page, 'p13', 1);
+        expect(await eventsOf(page, 'render')).toEqual([1, 1]);
+      });
+
+      test('a viewer hidden, navigated and revealed at the same width displays and reports the requested page', async ({ page }) => {
+        await openVanilla(page, 'p14');
+        await expectReported(page, 'p14', [1]);
+        await expectText(page, 'p14', 1);
+
+        await setShown(page, 'p14', false);
+        await nextFrames(page);
+        await jump(page, 'p14', 3);
+        expect(await eventsOf(page, 'getPage')).toEqual([1]);
+        expect(await reportedOf(page, 'p14')).toEqual([1]);
+
+        await setShown(page, 'p14', true);
+        await expectReported(page, 'p14', [1, 3]);
+        await expectText(page, 'p14', 3);
+        await expectSnapshots(page, 'p14', [1, 3]);
+      });
+
+      test('a viewer hidden, navigated and revealed within one frame displays and reports the requested page', async ({ page }) => {
+        await openVanilla(page, 'p17');
+        await expectReported(page, 'p17', [1]);
+        await expectText(page, 'p17', 1);
+
+        await page.evaluate(() => {
+          const host = document.getElementById('p17')?.parentElement;
+          if (!host) return;
+          host.style.display = 'none';
+          window.probes.p17?.goTo(3);
+          host.style.display = 'block';
+        });
+        await expectReported(page, 'p17', [1, 3]);
+        await expectText(page, 'p17', 3);
+      });
+
+      test('an invalid page never replaces a valid request that is still loading', async ({ page }) => {
+        await openVanilla(page, 'p15');
+        await expectReported(page, 'p15', [1]);
+        await holdAt(page, 'getPage', 3);
+        await jump(page, 'p15', 3);
+        await expectEvent(page, 'getPage', 3);
+
+        const shown = await page.evaluate(() => [Number.NaN, 2.5, Number.POSITIVE_INFINITY].map((target) => {
+          window.probes.p15?.goTo(target);
+          return document.querySelector<HTMLInputElement>('#p15 input.page-number-input')?.value;
+        }));
+        expect(shown).toEqual(['3', '3', '3']);
+
+        await releaseAt(page, 'getPage', 3);
+        await expectReported(page, 'p15', [1, 3]);
+        await expectText(page, 'p15', 3);
+        expect(await eventsOf(page, 'getPage')).toEqual([1, 3]);
+      });
+
+      test('teardown cancels the in-flight render, releases every page and ignores later jumps', async ({ page }) => {
+        await openVanilla(page, 'p16');
+        await expectReported(page, 'p16', [1]);
+        await holdAt(page, 'getTextContent', 2);
+        await jump(page, 'p16', 2);
+        await expectEvent(page, 'painted', 2);
+
+        await page.evaluate(() => { window.probes.p16?.teardown(); });
+        expect((await eventsOf(page, 'cleanup')).slice().sort()).toEqual([1, 2]);
+        await jump(page, 'p16', 4);
+        await releaseAt(page, 'getTextContent', 2);
+        await settle(page);
+        expect(await eventsOf(page, 'getPage')).toEqual([1, 2]);
+        expect(await reportedOf(page, 'p16')).toEqual([1]);
+        await expect(page.locator('#p16 > *')).toHaveCount(0);
+      });
     });
 
     test('the curried renderer maps over a list of containers and each teardown works', async ({ page }) => {

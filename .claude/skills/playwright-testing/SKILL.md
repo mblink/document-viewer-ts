@@ -20,7 +20,7 @@ The corollary: the tests are slower and more valuable than unit tests. Treat a f
 The procedure, every time you add or modify one:
 
 1. Write the test. Confirm it passes with the fix in place.
-2. **Revert the fix** (comment out the serialization, the generation check, the teardown — whatever the test guards).
+2. **Revert the fix** (comment out the `canvasFree` wait, the `isCurrent` check, the teardown — whatever the test guards).
 3. Re-run. **It must fail**, and fail for the reason you expect.
 4. Restore the fix. Re-run. It must pass.
 5. Only now is the test evidence.
@@ -67,14 +67,16 @@ Every one of these was written here, passed, and proved worthless under a negati
 
 | Assertion | Why it can't fail |
 | --- | --- |
-| `expect(layers).toHaveCount(1)` | `scaleTextLayer` ends in `replaceChildren`, so the count is exactly 1 by construction — no matter what the generation guard does. |
+| `expect(layers).toHaveCount(1)` | `scaleTextLayer` ends in `replaceChildren`, so the count is exactly 1 by construction — no matter what the `isCurrent` guard does. |
 | Counting opaque pixels to prove the canvas painted | pdf.js creates its context with `alpha: false` **and** fills the whole canvas white before executing a single operator, so alpha is always 255 and a blank page scores the same as a rendered one. Sample a region known to contain glyphs and count non-white pixels. |
 | Counting container children to detect a leaked listener | The leaked handler writes to *detached* nodes — the input, the canvas, the text layer are all off the DOM — so nothing is ever appended back and the count stays 0 either way. |
 | Asserting no errors at all on the example page | It embeds a live Microsoft Office viewer for its `.doc`, which throws CSP violations, font failures and XML parse errors of its own. Filter for the specific fault. |
 
 The shared root cause: **the assertion measures something the code guarantees for an unrelated reason.** Ask what single line you would delete to make it fail — if you can't name one, it isn't a control.
 
-Not every guard can be covered. The text-layer generation guard has no failing control at all under pdf.js 6: the layer is sized by CSS, so a superseded resize run landing last produces identical geometry *and* identical content. Say so rather than writing an assertion that merely passes.
+Not every guard can be covered. A superseded text-layer run landing last under pdf.js 6 has no failing control on geometry: the layer is sized by CSS, so identical geometry results. Content can differ, which is why page-API tests compare text. Say so rather than writing an assertion that merely passes.
+
+The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage` or `getTextContent` — and observes `render`, `painted` and `cleanup` calls without sleeping.
 
 ## The DOM contract
 
