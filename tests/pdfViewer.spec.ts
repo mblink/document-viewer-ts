@@ -375,8 +375,7 @@ test.describe('pdf viewer', () => {
 
       renderDocument(workerSrc)(div);
       await window.wait(3000);
-      const hidden = div.querySelector('canvas');
-      const whileHidden = hidden instanceof HTMLCanvasElement ? hidden.width : -1;
+      const whileHidden = div.querySelectorAll('.textLayer span').length;
 
       // A tab, accordion or modal opening fires no window resize event.
       host.style.display = 'block';
@@ -391,7 +390,7 @@ test.describe('pdf viewer', () => {
       };
     }, fixture);
 
-    expect(result.whileHidden).toBe(300);
+    expect(result.whileHidden).toBe(0);
     expect(result.width).toBeGreaterThan(0);
     expect(Math.abs(result.layerWidth - result.canvasCss)).toBeLessThanOrEqual(2);
   });

@@ -127,7 +127,7 @@ const runScenario = async (arg: {
   const h = window.documentViewerHarness;
   const { scenario, texts } = arg;
   const wants = (c: Check) => arg.checks.includes(c);
-  const squash = (text: string) => text.replace(/\s+/g, '');
+  const flat = (text: string) => text.replace(/\s+/g, '');
   const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
   const frame = () => new Promise<void>((resolve) => { requestAnimationFrame(() => { resolve(); }); });
 
@@ -312,7 +312,7 @@ const runScenario = async (arg: {
     const bh = box.offsetHeight;
     if (wants('displayed')) {
       if (bw === 0 || bh === 0) out.push(`the page box measures ${bw}x${bh} while everything is shown`);
-      const shownText = squash(layer?.textContent ?? '');
+      const shownText = flat(layer?.textContent ?? '');
       if (shownText !== texts[expected - 1]) {
         const which = texts.findIndex((t) => t === shownText) + 1;
         out.push(`page ${expected} is requested but ${which === 0 ? 'no page' : `page ${which}`} is displayed`);

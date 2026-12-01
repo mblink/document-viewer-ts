@@ -1,5 +1,5 @@
 div.document-viewer-ts.viewer-container {
-  /* refreshTextLayer overrides this inline once the canvas is measured. */
+  /* Overridden inline with the measured page box width over the page's natural width. */
   --scale-factor: 1;
 
   background: linear-gradient(#ffffff,#edebe9);
@@ -15,6 +15,31 @@ div.document-viewer-ts.viewer-container {
   overflow: scroll;
 }
 
+/*
+ * Layout never depends on a paint. The page box (.page-container) takes its
+ * width from the zoom (an inline percentage of .canvas-container) and its height
+ * from the page's aspect ratio, which the viewer publishes as --page-aspect.
+ * The canvas and text layer fill the box, so consumer CSS sizes the wrapper or
+ * the box and never the bitmap. These defaults have zero specificity so any
+ * consumer rule wins.
+ */
+:where(.document-viewer-ts div.wrapper) {
+  width: 100%;
+}
+
+/*
+ * A wrapper the consumer sizes by its content has the page's natural width
+ * (--page-width) as its preferred width, capped by whatever max-width it sets.
+ */
+:where(.document-viewer-ts div.canvas-container)::before {
+  content: "";
+  display: block;
+  flex: none;
+  height: 0;
+  max-width: 100%;
+  width: var(--page-width, 816px);
+}
+
 
 .document-viewer-ts div.canvas-container {
   display: flex;
@@ -23,7 +48,16 @@ div.document-viewer-ts.viewer-container {
   width: 100%;
 }
 
+:where(.document-viewer-ts div.page-container) {
+  aspect-ratio: var(--page-aspect, 612 / 792);
+  flex: none;
+}
+
 :where(.document-viewer-ts div.page-container > canvas) {
+  height: 100%;
+  left: 0;
+  position: absolute;
+  top: 0;
   width: 100%;
 }
 
