@@ -839,6 +839,22 @@ test.describe('pdf viewer', () => {
         await expectText(page, 'p23', 2);
       });
 
+      test('a viewer whose page container is hidden does no pdf work until it is revealed, then displays the requested page', async ({ page }) => {
+        await page.addStyleTag({ content: '#p24 .page-container { display: none; }' });
+        await openVanilla(page, 'p24');
+        await expect(page.locator('#p24 input.page-number-input')).toBeAttached(within);
+        await jump(page, 'p24', 2);
+        for (let i = 0; i < 12; i++) await nextFrames(page);
+        for (const kind of ['getPage', 'render', 'textReady', 'cleanup'] as const) {
+          expect(await eventsOf(page, kind)).toEqual([]);
+        }
+        expect(await reportedOf(page, 'p24')).toEqual([]);
+
+        await page.addStyleTag({ content: '#p24 .page-container { display: block; }' });
+        await expectReported(page, 'p24', [2]);
+        await expectText(page, 'p24', 2);
+      });
+
       test('a page painted and then superseded is released and never displayed or reported', async ({ page }) => {
         await openVanilla(page, 'p10');
         await expectReported(page, 'p10', [1]);

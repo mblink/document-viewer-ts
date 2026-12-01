@@ -146,6 +146,7 @@ const createLoadingIndicator = () => {
 export const renderPDF = (containerDiv: Element, documentUrl: string, options: ViewerOptions = {}): (() => void) => {
   const wrapperDiv = document.createElement('div');
   wrapperDiv.className = 'wrapper';
+  wrapperDiv.style.width = '100%';
   containerDiv.appendChild(wrapperDiv);
   const loadingIndicator = createLoadingIndicator();
   wrapperDiv.appendChild(loadingIndicator);
@@ -193,6 +194,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   const canvas = document.createElement('canvas');
   canvas.width = 0;
   canvas.height = 0;
+  canvas.style.width = '100%';
   const textLayerDiv = document.createElement('div');
 
   const controller = new AbortController();
@@ -284,7 +286,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     sweep();
     canvas.width = viewport.width;
     canvas.height = viewport.height;
-    canvas.style.width = '100%';
     const task = pdfPage.render({ canvas, viewport });
     flight.stage = { tag: 'painting', pdfPage, task };
     canvasFree = task.promise.then(noop, noop);
@@ -307,7 +308,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       // A viewer hidden since the request has no width to render at; it
       // renders when it is revealed.
       const width = (containerDiv as HTMLElement).clientWidth;
-      if (width === 0) {
+      if (width === 0 || canvas.offsetWidth === 0) {
         unlaid = true;
         return;
       }
@@ -355,7 +356,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       width: (containerDiv as HTMLElement).clientWidth,
       zoom: parseInt(zoomSelect.value),
     };
-    if (want.width === 0) return;
+    if (want.width === 0 || canvas.offsetWidth === 0) return;
     if (state.shown !== null && sameKey(state.shown.key, want)) return;
     if (state.flight !== null && sameKey(state.flight.key, want)) return;
     cancelFlight();
@@ -393,6 +394,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // accordion or modal revealing it, most importantly.
   const observer = new ResizeObserver(scheduleReconcile);
   observer.observe(containerDiv);
+  observer.observe(canvas);
 
   signal.addEventListener('abort', () => {
     observer.disconnect();
