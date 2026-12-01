@@ -391,7 +391,7 @@ test.describe('pdf viewer', () => {
       };
     }, fixture);
 
-    expect(result.whileHidden).toBe(0);
+    expect(result.whileHidden).toBe(300);
     expect(result.width).toBeGreaterThan(0);
     expect(Math.abs(result.layerWidth - result.canvasCss)).toBeLessThanOrEqual(2);
   });
@@ -416,6 +416,79 @@ test.describe('pdf viewer', () => {
 
     expect(box).not.toBeNull();
     expect(Math.abs(box!.layer - box!.canvas)).toBeLessThanOrEqual(2);
+  });
+
+  test('a consumer width on the wrapper sets the page width and scroll range at 50% and 400% zoom', async ({ page }) => {
+    const doc1 = page.locator('#doc-1');
+    await expect(doc1.locator('.textLayer span').first()).toBeAttached();
+    await page.addStyleTag({ content: '.document-viewer-ts .wrapper { width: 60%; }' });
+
+    const measure = () => page.evaluate(() => {
+      const w = document.querySelector('#doc-1 .wrapper');
+      const c = document.querySelector('#doc-1 .page-container');
+      const host = document.querySelector('#doc-1');
+      if (w === null || c === null || host === null) return null;
+      return {
+        host: host.clientWidth,
+        wrapper: w.getBoundingClientRect().width,
+        wrapperClient: w.clientWidth,
+        page: c.getBoundingClientRect().width,
+        range: w.scrollWidth - w.clientWidth,
+      };
+    });
+
+    for (const zoom of [50, 400]) {
+      await doc1.locator('.zoom-select').selectOption(`${zoom}`);
+      await settle(page);
+      const m = await measure();
+      expect(m).not.toBeNull();
+      expect(Math.abs(m!.wrapper - m!.host * 0.6)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m!.page - m!.wrapperClient * (zoom / 100))).toBeLessThanOrEqual(2);
+      expect(Math.abs(m!.range - Math.max(0, m!.page - m!.wrapperClient))).toBeLessThanOrEqual(2);
+    }
+  });
+
+  const consumerStyle = (css: string) => `
+    const s = document.createElement('style');
+    s.id = 'consumer-style';
+    s.textContent = ${JSON.stringify(css)};
+    new MutationObserver((_, o) => {
+      if (document.head === null) return;
+      document.head.append(s);
+      o.disconnect();
+    }).observe(document, { childList: true, subtree: true });
+  `;
+
+  test('a content-sized consumer wrapper renders at its max-width', async ({ page }) => {
+    await page.addInitScript(consumerStyle('.document-viewer-ts .wrapper { width: auto; max-width: 420px; margin-inline: auto; }'));
+    await page.goto('./viewer.html');
+    const doc1 = page.locator('#doc-1');
+    await expect(doc1.locator('.textLayer span').first()).toBeAttached({ timeout: 20000 });
+
+    const m = await page.evaluate(() => {
+      const w = document.querySelector('#doc-1 .wrapper');
+      const c = document.querySelector('#doc-1-canvas');
+      if (w === null || c === null) return null;
+      return { wrapper: w.getBoundingClientRect().width, canvas: c.getBoundingClientRect().width };
+    });
+    expect(m).not.toBeNull();
+    expect(Math.abs(m!.wrapper - 420)).toBeLessThanOrEqual(2);
+    expect(m!.canvas).toBeGreaterThan(300);
+    expect(m!.canvas).toBeLessThanOrEqual(420);
+  });
+
+  test('a viewer whose wrapper starts display:none renders once the consumer reveals it', async ({ page }) => {
+    await page.addInitScript(consumerStyle('.document-viewer-ts .wrapper { display: none; }'));
+    await page.goto('./viewer.html');
+    const doc1 = page.locator('#doc-1');
+    await expect(doc1.locator('input.page-number-input')).toBeAttached({ timeout: 20000 });
+    await settle(page);
+    await expect(doc1.locator('.textLayer span')).toHaveCount(0);
+
+    await page.evaluate(() => document.querySelector('#consumer-style')?.remove());
+    await expect(doc1.locator('.textLayer span').first()).toBeAttached({ timeout: 20000 });
+    const width = await page.evaluate(() => document.querySelector('#doc-1-canvas')?.getBoundingClientRect().width ?? 0);
+    expect(width).toBeGreaterThan(0);
   });
 
   test('serves the pdfjs wasm decoders beside the worker', async ({ page }) => {
@@ -905,7 +978,7 @@ test.describe('pdf viewer', () => {
       test('a viewer hidden when it renders renders nothing until it is revealed', async ({ page }) => {
         await openVanilla(page, 'p9', { hidden: true });
         await expect(page.locator('#p9 input.page-number-input')).toBeAttached(within);
-        expect(await page.locator('#p9 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1)).toBe(0);
+        expect(await page.locator('#p9 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1)).toBe(300);
         expect(await eventsOf(page, 'getPage')).toEqual([]);
         expect(await eventsOf(page, 'render')).toEqual([]);
         expect(await reportedOf(page, 'p9')).toEqual([]);

@@ -23,6 +23,10 @@ div.document-viewer-ts.viewer-container {
   width: 100%;
 }
 
+:where(.document-viewer-ts div.page-container > canvas) {
+  width: 100%;
+}
+
 .document-viewer-ts div.page-container {
   box-shadow: 0 0 3px #d2d5d8;
   position: relative;

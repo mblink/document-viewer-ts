@@ -146,7 +146,6 @@ const createLoadingIndicator = () => {
 export const renderPDF = (containerDiv: Element, documentUrl: string, options: ViewerOptions = {}): (() => void) => {
   const wrapperDiv = document.createElement('div');
   wrapperDiv.className = 'wrapper';
-  wrapperDiv.style.width = '100%';
   containerDiv.appendChild(wrapperDiv);
   const loadingIndicator = createLoadingIndicator();
   wrapperDiv.appendChild(loadingIndicator);
@@ -192,9 +191,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   };
 
   const canvas = document.createElement('canvas');
-  canvas.width = 0;
-  canvas.height = 0;
-  canvas.style.width = '100%';
+  const laidOut = () => canvas.getClientRects().length > 0;
   const textLayerDiv = document.createElement('div');
 
   const controller = new AbortController();
@@ -308,7 +305,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       // A viewer hidden since the request has no width to render at; it
       // renders when it is revealed.
       const width = (containerDiv as HTMLElement).clientWidth;
-      if (width === 0 || canvas.offsetWidth === 0) {
+      if (width === 0 || !laidOut()) {
         unlaid = true;
         return;
       }
@@ -324,7 +321,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       // this must come from the laid-out canvas: deriving it from the container
       // overshoots wherever .wrapper reserves a classic scrollbar. A canvas
       // that is not laid out cannot carry a text layer.
-      if (canvas.offsetWidth === 0 || viewport.width === 0) {
+      if (!laidOut() || viewport.width === 0) {
         blank();
         unlaid = true;
         return;
@@ -356,7 +353,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       width: (containerDiv as HTMLElement).clientWidth,
       zoom: parseInt(zoomSelect.value),
     };
-    if (want.width === 0 || canvas.offsetWidth === 0) return;
+    if (want.width === 0 || !laidOut()) return;
     if (state.shown !== null && sameKey(state.shown.key, want)) return;
     if (state.flight !== null && sameKey(state.flight.key, want)) return;
     cancelFlight();
