@@ -102,3 +102,45 @@ export default () =>
 `renderDocument` returns a teardown function, and the React `Viewer` calls it on
 unmount: it cancels any in-flight page render, removes the resize listener and
 destroys the pdf.js document and its worker.
+
+### Page API
+
+Both props are optional; a viewer given neither behaves as before.
+
+| React prop | Type | Meaning |
+| --- | --- | --- |
+| `page` | `number` | 1-based page to show. The viewer jumps to it whenever it changes. |
+| `onPageChange` | `(page: number) => void` | Called with the 1-based page each time the displayed page changes: the first page shown, the prev/next buttons, the page-number input, arrow keys, and a `page` change. Repeats of the same page are not reported. |
+
+```
+import React, { useState } from 'react'
+import { Viewer } from 'document-viewer-ts'
+export default () => {
+  const [page, setPage] = useState(1);
+  return <Viewer
+    documentId="doc-1"
+    documentUrl="https://example.com/doc.pdf"
+    workerSrc="PATH/TO/WORKER/pdf.worker.min.mjs"
+    page={page}
+    onPageChange={setPage}
+  />
+}
+```
+
+Out-of-range pages are clamped to `1..numPages`, matching the page-number input. A `page` that is not an integer (`NaN`, `2.5`) is ignored. A `page` given before the document finishes loading is applied once it has. Only PDFs have pages; other document types ignore both props.
+
+#### Vanilla JS
+
+`init` renders every `.viewer-container` with default options. To use the page API, render a container yourself:
+
+```
+import { goToPage, renderDocument } from 'document-viewer-ts'
+
+const container = document.getElementById('doc-1');
+const teardown = renderDocument(workerSrc)(container, {
+  page: 3,                                  // optional initial page
+  onPageChange: (page) => console.log(page) // optional
+});
+
+goToPage(container)(5); // jump later; same clamping rules
+```

@@ -4,7 +4,11 @@ declare global {
   interface Window {
     wait: (ms: number) => Promise<void>;
     documentViewerHarness: {
-      renderDocument: (workerSrc: string) => (containerDiv: Element) => () => void;
+      goToPage: (containerDiv: Element) => (page: number) => void;
+      renderDocument: (workerSrc: string) => (
+        containerDiv: Element,
+        options?: { page?: number | undefined; onPageChange?: ((page: number) => void) | undefined },
+      ) => () => void;
       workerSrc: string;
     };
   }
@@ -414,5 +418,96 @@ test.describe('pdf viewer', () => {
     const probe = await page.request.get('/wasm/openjpeg_nowasm_fallback.js');
     expect(probe.status()).toBe(200);
     expect(notFound).toEqual([]);
+  });
+
+  test.describe('page api', () => {
+    type PageProbe = { reported: number[]; input: string; numPages: number };
+
+    const probe = (page: Page, probeId: string, probeOptions: { page?: number }, probeJumps: number[]): Promise<PageProbe> =>
+      page.evaluate(async (args) => {
+        const { id, options, jumps } = args;
+        const { goToPage, renderDocument, workerSrc } = window.documentViewerHarness;
+        const div = document.createElement('div');
+        div.className = 'viewer-container';
+        div.id = id;
+        div.setAttribute('data-document-url', args.fixtureUrl);
+        document.body.appendChild(div);
+
+        const reported: number[] = [];
+        renderDocument(workerSrc)(div, { ...options, onPageChange: (p) => { reported.push(p); } });
+        await window.wait(3000);
+        for (const j of jumps) {
+          goToPage(div)(j);
+          await window.wait(500);
+        }
+        await window.wait(1500);
+        const input = div.querySelector('input.page-number-input');
+        const count = div.querySelector('.page-number > div:last-child');
+        return {
+          reported,
+          input: input instanceof HTMLInputElement ? input.value : '',
+          numPages: Number(count?.textContent),
+        };
+      }, { fixtureUrl: fixture, id: probeId, options: probeOptions, jumps: probeJumps });
+
+    test('opens on the page option and reports it', async ({ page }) => {
+      const result = await probe(page, 'page-api-1', { page: 4 }, []);
+      expect(result.input).toBe('4');
+      expect(result.reported).toEqual([4]);
+    });
+
+    test('jumps when goToPage is called and reports each distinct page', async ({ page }) => {
+      const result = await probe(page, 'page-api-2', {}, [3, 3, 5]);
+      expect(result.input).toBe('5');
+      expect(result.reported).toEqual([1, 3, 5]);
+    });
+
+    test('reports pages reached through the controls', async ({ page }) => {
+      const result = await page.evaluate(async (fixtureUrl) => {
+        const { renderDocument, workerSrc } = window.documentViewerHarness;
+        const div = document.createElement('div');
+        div.className = 'viewer-container';
+        div.id = 'page-api-3';
+        div.setAttribute('data-document-url', fixtureUrl);
+        document.body.appendChild(div);
+        const reported: number[] = [];
+        renderDocument(workerSrc)(div, { onPageChange: (p) => { reported.push(p); } });
+        await window.wait(3000);
+        div.querySelector<HTMLButtonElement>('.next-button')?.click();
+        await window.wait(1000);
+        const input = div.querySelector<HTMLInputElement>('input.page-number-input');
+        if (input !== null) {
+          input.value = '7';
+          input.dispatchEvent(new Event('change'));
+        }
+        await window.wait(1000);
+        return reported;
+      }, fixture);
+      expect(result).toEqual([1, 2, 7]);
+    });
+
+    test('clamps out-of-range pages and ignores non-integers', async ({ page }) => {
+      const high = await probe(page, 'page-api-4', {}, [100000]);
+      expect(high.numPages).toBeGreaterThan(1);
+      expect(high.input).toBe(`${high.numPages}`);
+      expect(high.reported).toEqual([1, high.numPages]);
+
+      const low = await probe(page, 'page-api-5', {}, [3, 0, -5]);
+      expect(low.input).toBe('1');
+      expect(low.reported).toEqual([1, 3, 1]);
+
+      const ignored = await probe(page, 'page-api-6', {}, [2, 2.5, Number.NaN]);
+      expect(ignored.input).toBe('2');
+      expect(ignored.reported).toEqual([1, 2]);
+
+      const initial = await probe(page, 'page-api-7', { page: 100000 }, []);
+      expect(initial.input).toBe(`${initial.numPages}`);
+    });
+
+    test('a viewer given neither option starts on page one', async ({ page }) => {
+      const result = await probe(page, 'page-api-8', {}, []);
+      expect(result.input).toBe('1');
+      await expect(page.locator('#doc-1 input.page-number-input')).toHaveValue('1');
+    });
   });
 });

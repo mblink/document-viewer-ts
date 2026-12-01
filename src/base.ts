@@ -44,6 +44,20 @@ const defaultWidth = 80;
 const PDFtoCSSConvert = 96 / 72;
 const defaultPageWidth = 700;
 
+export type ViewerOptions = {
+  readonly page?: number | undefined;
+  readonly onPageChange?: ((page: number) => void) | undefined;
+};
+
+const clampPage = (numPages: number) => (page: number): number | undefined =>
+  Number.isInteger(page) ? Math.max(1, Math.min(page, numPages)) : undefined;
+
+const pageJumps = new WeakMap<Element, (page: number) => void>();
+
+export const goToPage = (containerDiv: Element) => (page: number): void => {
+  pageJumps.get(containerDiv)?.(page);
+};
+
 type CurrentPage = {
   textContent: TextContent;
   pdfPage: PDFPageProxy;
@@ -96,7 +110,7 @@ const createLoadingIndicator = () => {
   return container;
 };
 
-export const renderPDF = (containerDiv: Element, documentUrl: string): (() => void) => {
+export const renderPDF = (containerDiv: Element, documentUrl: string, options: ViewerOptions = {}): (() => void) => {
   const wrapperDiv = document.createElement('div');
   wrapperDiv.className = 'wrapper';
   containerDiv.appendChild(wrapperDiv);
@@ -241,6 +255,16 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
     loadingTask.destroy().catch(noop);
   });
 
+  // Jumps requested before the document loads wait here; afterwards they go
+  // straight to displayPage through the function installed on load.
+  let pendingPage = options.page;
+  let jumpTo: (page: number) => void = (page) => { pendingPage = page; };
+  const jump = (page: number) => { jumpTo(page); };
+  pageJumps.set(containerDiv, jump);
+  signal.addEventListener('abort', () => {
+    if (pageJumps.get(containerDiv) === jump) pageJumps.delete(containerDiv);
+  });
+
   const destroy = () => { controller.abort(); };
 
   void (async () => {
@@ -309,9 +333,16 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
         if (previous !== null && previous.pdfPage !== pdfPage) previous.pdfPage.cleanup();
       };
 
+      const clamp = clampPage(pdfDocument.numPages);
+      let reportedPage: number | null = null;
+
       const displayPage = (page: number): Promise<void> => {
         requestedPage = page;
         pageNumberInput.value = `${page}`;
+        if (reportedPage !== page) {
+          reportedPage = page;
+          options.onPageChange?.(page);
+        }
         // Frees the canvas synchronously so the next chain link can claim it.
         if (currentRenderTask !== null) currentRenderTask.cancel();
         renderChain = renderChain
@@ -377,7 +408,12 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
 
       (containerDiv as HTMLDivElement).focus();
 
-      await displayPage(1);
+      jumpTo = (page) => {
+        const target = clamp(page);
+        if (target !== undefined && target !== requestedPage) void displayPage(target);
+      };
+
+      await displayPage(pendingPage === undefined ? 1 : clamp(pendingPage) ?? 1);
     } catch (err) {
       if (ignorable(err)) return;
       // Releases the worker and the observer too; the wrapper goes with it.
@@ -418,7 +454,7 @@ const renderErrorMessage = (containerDiv: Element) => (errorMessage: string) => 
 // the DOM they were built for.
 const teardowns = new WeakMap<Element, () => void>();
 
-const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => void) => {
+const renderDocumentIn = (workerSrc: string) => (containerDiv: Element, options: ViewerOptions): (() => void) => {
   try {
     containerDiv.innerHTML = '';
     const documentUrl = containerDiv.getAttribute('data-document-url');
@@ -432,7 +468,7 @@ const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => 
           (() => globalThis)();
           new File([], 'test.txt');
           GlobalWorkerOptions.workerSrc = workerSrc;
-          return renderPDF(containerDiv, documentUrl);
+          return renderPDF(containerDiv, documentUrl, options);
         } catch {
           renderErrorMessage(containerDiv)('Your browser does not support showing PDF previews. Click the download button to view this document.');
           return noop;
@@ -452,9 +488,9 @@ const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => 
   }
 };
 
-export const renderDocument = (workerSrc: string) => (containerDiv: Element): (() => void) => {
+export const renderDocument = (workerSrc: string) => (containerDiv: Element, options: ViewerOptions = {}): (() => void) => {
   teardowns.get(containerDiv)?.();
-  const destroy = renderDocumentIn(workerSrc)(containerDiv);
+  const destroy = renderDocumentIn(workerSrc)(containerDiv, options);
   const teardown = () => {
     // A superseded render was already torn down when its replacement claimed
     // the container; running this again would blank the live viewer.
@@ -471,7 +507,7 @@ export const renderDocument = (workerSrc: string) => (containerDiv: Element): ((
 
 const loadDocuments = (workerSrc: string) => () => {
   const containerDivs = document.getElementsByClassName('viewer-container');
-  Array.from(containerDivs).forEach(renderDocument(workerSrc));
+  Array.from(containerDivs).forEach((div) => renderDocument(workerSrc)(div));
 };
 
 export const init = (workerSrc: string) => {
