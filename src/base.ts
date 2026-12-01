@@ -219,7 +219,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // claims a canvas the first still holds, so a flight waits for this before
   // painting.
   let canvasFree: Promise<void> = Promise.resolve();
-  let retried: RenderKey | null = null;
 
   // pdf.js caches every page it hands out; without this a long official
   // statement retains the operator list and decoded images of every page the
@@ -269,7 +268,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     if (signal.aborted || state.flight !== flight) return;
     state.shown = shown;
     state.flight = null;
-    retried = null;
     sweep();
     report(shown.key.page);
   };
@@ -343,7 +341,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       const current = state.flight === flight;
       if (current) state.flight = null;
       sweep();
-      if (current && unlaid) retry(flight.key);
+      if (current && unlaid) scheduleReconcile();
     }
   };
 
@@ -367,9 +365,10 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   };
 
   // An animated reveal or a dragged split pane changes width every frame, so
-  // reconciling is debounced to the frame. A page requested while hidden also
-  // reconciles on the next frame, because a viewer hidden and revealed within
-  // one frame produces no resize notification.
+  // reconciling is debounced to the frame. A page requested while hidden, and a
+  // flight that ends for want of layout, also reconcile on the next frame,
+  // because a viewer hidden and revealed within one frame produces no resize
+  // notification.
   let resizeFrame = 0;
   const scheduleReconcile = () => {
     if (resizeFrame !== 0) cancelAnimationFrame(resizeFrame);
@@ -377,16 +376,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       resizeFrame = 0;
       reconcile();
     });
-  };
-
-  // A flight that ended because the viewer had no layout leaves its page
-  // unshown, and a viewer hidden and revealed within one frame produces no
-  // resize notification, so the next frame reconciles. The same key is retried
-  // once, which keeps a viewer that never lays out from rendering every frame.
-  const retry = (key: RenderKey) => {
-    if (retried !== null && sameKey(retried, key)) return;
-    retried = key;
-    scheduleReconcile();
   };
 
   const request = (page: number) => {

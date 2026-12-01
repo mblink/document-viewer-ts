@@ -3,7 +3,7 @@ import { Page, expect, test } from '@playwright/test';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 type Probe = { reported: number[]; snapshots: string[]; layers: string[]; goTo: (page: number) => void; teardown: () => void };
-type EventKind = 'getPage' | 'gotPage' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
+type EventKind = 'getPage' | 'gotPage' | 'textReady' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 type Mount = {
   update: (props: { page?: number; log: string }) => void;
@@ -784,23 +784,59 @@ test.describe('pdf viewer', () => {
         await holdAt(page, 'getTextContent', 2);
         await jump(page, 'p20', 2);
         await expectEvent(page, 'painted', 2);
+        await expectEvent(page, 'textReady', 2);
 
         // Only microtasks separate hiding from revealing, so no frame, and no
         // resize notification, falls between them.
-        await page.evaluate(async () => {
+        const heardWhileHidden = await page.evaluate(async () => {
           const host = document.getElementById('p20')?.parentElement;
-          if (!host) return;
+          if (!host) return false;
           host.style.display = 'none';
           window.releases['getTextContent:2']?.();
           const heard = () => window.documentViewerHarness.pdfEvents().some((e) => e.kind === 'gotText' && e.page === 2);
           for (let i = 0; i < 10000 && !heard(); i++) await Promise.resolve();
           for (let i = 0; i < 100; i++) await Promise.resolve();
+          const received = heard() && getComputedStyle(host).display === 'none';
           host.style.display = 'block';
+          return received;
         });
-        expect(await eventsOf(page, 'gotText')).toContain(2);
+        expect(heardWhileHidden).toBe(true);
 
         await expectReported(page, 'p20', [1, 2]);
         await expectText(page, 'p20', 2);
+      });
+
+      test('a viewer whose first reveal retry found no layout still recovers from a later same-frame hide and reveal', async ({ page }) => {
+        await openVanilla(page, 'p23');
+        await expectReported(page, 'p23', [1]);
+        await holdAt(page, 'getTextContent', 2);
+        await jump(page, 'p23', 2);
+        await expectEvent(page, 'textReady', 2);
+
+        await setShown(page, 'p23', false);
+        await releaseAt(page, 'getTextContent', 2);
+        await expectEvent(page, 'gotText', 2);
+        await flush(page);
+        await nextFrames(page);
+        await nextFrames(page);
+        expect(await reportedOf(page, 'p23')).toEqual([1]);
+
+        await holdAt(page, 'getTextContent', 2);
+        await setShown(page, 'p23', true);
+        await expect.poll(async () => (await eventsOf(page, 'textReady')).filter((n) => n === 2).length, within).toBe(2);
+
+        await page.evaluate(async () => {
+          const host = document.getElementById('p23')?.parentElement;
+          if (!host) return;
+          host.style.display = 'none';
+          window.releases['getTextContent:2']?.();
+          const heard = () => window.documentViewerHarness.pdfEvents().filter((e) => e.kind === 'gotText' && e.page === 2).length === 2;
+          for (let i = 0; i < 10000 && !heard(); i++) await Promise.resolve();
+          for (let i = 0; i < 100; i++) await Promise.resolve();
+          host.style.display = 'block';
+        });
+        await expectReported(page, 'p23', [1, 2]);
+        await expectText(page, 'p23', 2);
       });
 
       test('a page painted and then superseded is released and never displayed or reported', async ({ page }) => {
@@ -966,12 +1002,13 @@ test.describe('pdf viewer', () => {
         expect(await eventsOf(page, 'getPage')).toEqual([1, 3]);
       });
 
-      test('teardown cancels the in-flight render, releases every page and ignores later jumps', async ({ page }) => {
+      test('teardown while a text result is held releases every page and ignores later jumps', async ({ page }) => {
         await openVanilla(page, 'p16');
         await expectReported(page, 'p16', [1]);
         await holdAt(page, 'getTextContent', 2);
         await jump(page, 'p16', 2);
         await expectEvent(page, 'painted', 2);
+        await expectEvent(page, 'textReady', 2);
 
         await page.evaluate(() => { window.probes.p16?.teardown(); });
         expect((await eventsOf(page, 'cleanup')).slice().sort()).toEqual([1, 2]);
@@ -1083,6 +1120,8 @@ test.describe('pdf viewer', () => {
       await page.evaluate(() => { window.releases['getTextContent:2'] = window.documentViewerHarness.hold('getTextContent', 2); });
       await updateReact(page, 'r5', { page: 2, log: 'r5-a' });
       await expect.poll(() => page.evaluate(() => window.documentViewerHarness.pdfEvents().some((e) => e.kind === 'painted' && e.page === 2)), within)
+        .toBe(true);
+      await expect.poll(() => page.evaluate(() => window.documentViewerHarness.pdfEvents().some((e) => e.kind === 'textReady' && e.page === 2)), within)
         .toBe(true);
 
       await transitionReact(page, 'r5', { page: 3, log: 'r5-b' }, 'getTextContent:2');

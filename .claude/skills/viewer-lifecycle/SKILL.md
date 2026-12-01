@@ -18,7 +18,7 @@ These are the properties that must hold. The mechanism enforcing them may change
 5. **A container renders once.** `init()` calls into the viewer twice (immediately and again on `window.load`), and React StrictMode mounts effects twice. Re-rendering a container must tear down the previous render first.
 6. **The user's intent wins over completion order.** The page shown must be the last page requested, not whichever render happened to finish last.
 7. **Never display a page that is not `shown` and reported.** A cancelled flight that already painted is not held until something replaces its pixels; it is cleared. While a replacement loads, the viewer is blank rather than showing the page it abandoned. (Transiently, a flight's own pixels are visible while it extracts text; they stay unreported and are cleared if it is cancelled.)
-8. **A flight that ends without showing its page because the viewer had no layout schedules a reconcile.** A viewer hidden and revealed within one frame produces no resize notification, so nothing else would retry. `retry` allows one retry per key.
+8. **A viewer with a requested page and a layout always ends up showing it.** A flight that ends without showing its page because the viewer had no layout schedules a reconcile for the next frame, since a viewer hidden and revealed within one frame produces no resize notification. There is no retry budget or saved key: the frame is debounced, so a pending reconcile is never duplicated, and a reconcile that runs while there is still no layout costs nothing and spends nothing. Recovery depends on neither how many hides and reveals happen nor when.
 
 ## How they are enforced today
 

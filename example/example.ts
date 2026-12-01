@@ -9,7 +9,7 @@ type ViewerProps = ComponentProps<typeof Viewer>;
 
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 type PdfEvent = {
-  readonly kind: 'getPage' | 'gotPage' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
+  readonly kind: 'getPage' | 'gotPage' | 'textReady' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
   readonly page: number;
 };
 
@@ -158,6 +158,7 @@ const installHooks = async (): Promise<void> => {
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
     const gate = holds.get(holdKey('getTextContent', this.pageNumber));
     const content = await originalGetTextContent.call(this, params);
+    events.push({ kind: 'textReady', page: this.pageNumber });
     await gate;
     events.push({ kind: 'gotText', page: this.pageNumber });
     return content;
