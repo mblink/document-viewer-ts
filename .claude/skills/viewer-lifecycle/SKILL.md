@@ -36,7 +36,7 @@ These are the properties that must hold. The mechanism enforcing them may change
 | 5 | A module-level `WeakMap` of container → teardown. A teardown that is no longer the map's entry returns immediately — it belongs to a render that was already released, and re-running it would blank the live one |
 | 5 | A module-level `WeakMap` of container → teardown; the previous teardown runs before a re-render |
 | 8, 9 | `measure()`, `paint()` (reshapes the box then measures, in one synchronous step) and `resume()` at each await |
-| 10 | `rearm()` in `reconcile()`, guarded by `state.hidden` and `delivering` |
+| 10 | `rearm()` in `reconcile()`, guarded by `state.hidden`: it re-observes the page box from a deferred task of its own (never inside an observer delivery), and that task returns first if `signal.aborted` |
 
 Two details that look like style but are load-bearing:
 
