@@ -104,31 +104,97 @@ type Shown = {
   readonly pdfPage: PDFPageProxy;
 };
 
+type Screen =
+  | { readonly tag: 'blank' }
+  | { readonly tag: 'showing'; readonly shown: Shown };
+
+type Slot =
+  | { readonly tag: 'idle' }
+  | { readonly tag: 'flying'; readonly flight: Flight };
+
+type Reported =
+  | { readonly tag: 'nothing' }
+  | { readonly tag: 'page'; readonly page: number };
+
 type ViewerState = {
   requested: number;
-  shown: Shown | null;
-  flight: Flight | null;
-  reported: number | null;
+  shown: Screen;
+  flight: Slot;
+  reported: Reported;
   hidden: boolean;
 };
+
+const blankScreen: Screen = { tag: 'blank' };
+
+const idleSlot: Slot = { tag: 'idle' };
 
 type Phase =
   | { readonly tag: 'loading' }
   | { readonly tag: 'ready'; readonly pdfDocument: PDFDocumentProxy };
 
-const stagePage = (stage: Stage): PDFPageProxy | null => {
+const stageUses = (stage: Stage, pdfPage: PDFPageProxy): boolean => {
   switch (stage.tag) {
     case 'loading':
-      return null;
+      return false;
     case 'fetched':
     case 'painting':
-      return stage.pdfPage;
+      return stage.pdfPage === pdfPage;
   }
 };
 
-class Superseded extends Error {}
+const slotUses = (slot: Slot, pdfPage: PDFPageProxy): boolean => {
+  switch (slot.tag) {
+    case 'idle':
+      return false;
+    case 'flying':
+      return stageUses(slot.flight.stage, pdfPage);
+  }
+};
 
-class Hidden extends Error {}
+const screenUses = (screen: Screen, pdfPage: PDFPageProxy): boolean => {
+  switch (screen.tag) {
+    case 'blank':
+      return false;
+    case 'showing':
+      return screen.shown.pdfPage === pdfPage;
+  }
+};
+
+const screenMatches = (screen: Screen, want: RenderKey): boolean => {
+  switch (screen.tag) {
+    case 'blank':
+      return false;
+    case 'showing':
+      return sameKey(screen.shown.key, want);
+  }
+};
+
+const slotMatches = (slot: Slot, want: RenderKey): boolean => {
+  switch (slot.tag) {
+    case 'idle':
+      return false;
+    case 'flying':
+      return sameKey(slot.flight.key, want);
+  }
+};
+
+type Departure =
+  | { readonly tag: 'superseded' }
+  | { readonly tag: 'hidden' };
+
+type Checkpoint =
+  | { readonly tag: 'current' }
+  | Departure;
+
+type Exit =
+  | { readonly tag: 'finished' }
+  | Departure;
+
+type Painted =
+  | { readonly tag: 'hidden' }
+  | { readonly tag: 'painting'; readonly task: RenderTask };
+
+const finished: Exit = { tag: 'finished' };
 
 // A text layer is never cancelled: pdf.js nulls its reader on cancel and then
 // reads it again from the pending chunk, an uncaught TypeError. A superseded
@@ -231,9 +297,9 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   const state: ViewerState = {
     requested: (options.page === undefined ? undefined : integerPage(options.page)) ?? 1,
-    shown: null,
-    flight: null,
-    reported: null,
+    shown: blankScreen,
+    flight: idleSlot,
+    reported: { tag: 'nothing' },
     hidden: false,
   };
   let phase: Phase = { tag: 'loading' };
@@ -249,9 +315,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // reader visited.
   const sweep = () => {
     held.forEach((pdfPage) => {
-      const inUse = state.shown?.pdfPage === pdfPage ||
-        (state.flight !== null && stagePage(state.flight.stage) === pdfPage);
-      if (inUse) return;
+      if (screenUses(state.shown, pdfPage) || slotUses(state.flight, pdfPage)) return;
       held.delete(pdfPage);
       pdfPage.cleanup();
     });
@@ -271,33 +335,48 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     void settled.then(() => { if (canvasFree === settled) blank(); });
   };
 
+  const flies = (flight: Flight): boolean => state.flight.tag === 'flying' && state.flight.flight === flight;
+
   const cancelFlight = () => {
-    const flight = state.flight;
-    state.flight = null;
-    if (flight?.stage.tag === 'painting') {
-      flight.stage.task.cancel();
-      blankWhenFree();
+    const slot = state.flight;
+    state.flight = idleSlot;
+    switch (slot.tag) {
+      case 'idle':
+        break;
+      case 'flying': {
+        const stage = slot.flight.stage;
+        switch (stage.tag) {
+          case 'painting':
+            stage.task.cancel();
+            blankWhenFree();
+            break;
+          case 'loading':
+          case 'fetched':
+            break;
+        }
+        break;
+      }
     }
     sweep();
   };
 
   const report = (page: number) => {
-    if (state.reported === page) return;
-    state.reported = page;
+    if (state.reported.tag === 'page' && state.reported.page === page) return;
+    state.reported = { tag: 'page', page };
     options.onPageChange?.(page);
   };
 
   const show = (flight: Flight, shown: Shown) => {
-    if (signal.aborted || state.flight !== flight) return;
-    state.shown = shown;
-    state.flight = null;
+    if (signal.aborted || !flies(flight)) return;
+    state.shown = { tag: 'showing', shown };
+    state.flight = idleSlot;
     sweep();
     report(shown.key.page);
   };
 
   const adopt = (flight: Flight, pdfPage: PDFPageProxy) => {
     held.add(pdfPage);
-    if (state.flight === flight) flight.stage = { tag: 'fetched', pdfPage };
+    if (flies(flight)) flight.stage = { tag: 'fetched', pdfPage };
     sweep();
   };
 
@@ -313,13 +392,13 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // Everything that leaves the screen showing the old page and starts a render
   // happens in one synchronous step, so the box is measured after it has been
   // reshaped and before anything awaits.
-  const paint = (flight: Flight, pdfPage: PDFPageProxy, natural: PageViewport): RenderTask => {
-    state.shown = null;
+  const paint = (flight: Flight, pdfPage: PDFPageProxy, natural: PageViewport): Painted => {
+    state.shown = blankScreen;
     textLayerDiv.replaceChildren();
     sweep();
     shapeBox(natural);
     const measured = measure();
-    if (measured.tag === 'hidden') throw new Hidden();
+    if (measured.tag === 'hidden') return { tag: 'hidden' };
     const box = measured.box;
     flight.key = { ...flight.key, ...box };
     const bitmap = fittedBitmap(box);
@@ -333,55 +412,79 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     });
     flight.stage = { tag: 'painting', pdfPage, task };
     canvasFree = task.promise.then(noop, noop);
-    return task;
+    return { tag: 'painting', task };
   };
 
   const run = async (pdfDocument: PDFDocumentProxy, flight: Flight): Promise<void> => {
-    const isCurrent = () => !signal.aborted && state.flight === flight;
+    const isCurrent = () => !signal.aborted && flies(flight);
     // Every await in a flight resumes through here, so the flight is checked
     // for currency and layout in the same synchronous step that continues it:
     // a check made in a separate microtask leaves room for a navigation to
     // cancel the flight and the stale one still to start pdf work. A flight
-    // that is superseded or hidden throws into the funnel below.
-    const resume = <A>(p: Promise<A>, next: (a: A) => Promise<void> | undefined): Promise<void> =>
+    // that is superseded or hidden leaves through the funnel below.
+    const checkpoint = (): Checkpoint => {
+      if (!isCurrent()) return { tag: 'superseded' };
+      switch (measure().tag) {
+        case 'hidden':
+          return { tag: 'hidden' };
+        case 'laidOut':
+          return { tag: 'current' };
+      }
+    };
+    const resume = <A>(p: Promise<A>, next: (a: A) => Promise<Exit> | Exit): Promise<Exit> =>
       p.then((a) => {
-        if (!isCurrent()) throw new Superseded();
-        if (measure().tag === 'hidden') throw new Hidden();
-        return next(a);
+        const at = checkpoint();
+        switch (at.tag) {
+          case 'current':
+            return next(a);
+          case 'superseded':
+          case 'hidden':
+            return at;
+        }
       });
     let failed = false;
     try {
-      await resume(
+      const exit = await resume(
         pdfDocument.getPage(flight.key.page).then((pdfPage) => {
           adopt(flight, pdfPage);
           return pdfPage;
         }),
         (pdfPage) => resume(canvasFree, () => {
           const natural = pdfPage.getViewport({ scale: 1 });
-          return resume(paint(flight, pdfPage, natural).promise, () =>
-            resume(pdfPage.getTextContent(), (textContent) => {
-              const scale = flight.key.width / natural.width;
-              textLayerDiv.style.setProperty('--scale-factor', `${scale}`);
-              return resume(scaleTextLayer(textContent, pdfPage, scale), (textLayer) => {
-                textLayerDiv.replaceChildren(textLayer);
-                show(flight, { key: flight.key, pdfPage });
-                return undefined;
-              });
-            }));
+          const painted = paint(flight, pdfPage, natural);
+          switch (painted.tag) {
+            case 'hidden':
+              return painted;
+            case 'painting':
+              return resume(painted.task.promise, () =>
+                resume(pdfPage.getTextContent(), (textContent) => {
+                  const scale = flight.key.width / natural.width;
+                  textLayerDiv.style.setProperty('--scale-factor', `${scale}`);
+                  return resume(scaleTextLayer(textContent, pdfPage, scale), (textLayer) => {
+                    textLayerDiv.replaceChildren(textLayer);
+                    show(flight, { key: flight.key, pdfPage });
+                    return finished;
+                  });
+                }));
+          }
         }),
       );
+      switch (exit.tag) {
+        case 'hidden':
+          if (isCurrent() && state.shown.tag === 'blank') blank();
+          break;
+        case 'finished':
+        case 'superseded':
+          break;
+      }
     } catch (err) {
       if (!isCurrent()) return;
-      if (err instanceof Hidden) {
-        if (state.shown === null) blank();
-        return;
-      }
       if (isCancelled(err)) return;
       failed = true;
       handleError(containerDiv)(err);
     } finally {
-      const current = state.flight === flight;
-      if (current) state.flight = null;
+      const current = flies(flight);
+      if (current) state.flight = idleSlot;
       sweep();
       if (current && !failed) reconcile();
     }
@@ -395,7 +498,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // frames.
   const reconcile = () => {
     if (signal.aborted || phase.tag === 'loading') return;
-    if (state.flight !== null && state.flight.key.page !== state.requested) cancelFlight();
+    if (state.flight.tag === 'flying' && state.flight.flight.key.page !== state.requested) cancelFlight();
     const measured = measure();
     if (measured.tag === 'hidden') {
       if (!state.hidden) rearm();
@@ -405,11 +508,10 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     state.hidden = false;
     const box = measured.box;
     const want: RenderKey = { ...box, page: state.requested, zoom: currentZoom() };
-    if (state.shown !== null && sameKey(state.shown.key, want)) return;
-    if (state.flight !== null && sameKey(state.flight.key, want)) return;
+    if (screenMatches(state.shown, want) || slotMatches(state.flight, want)) return;
     cancelFlight();
     const flight: Flight = { key: want, stage: { tag: 'loading' } };
-    state.flight = flight;
+    state.flight = { tag: 'flying', flight };
     void run(phase.pdfDocument, flight);
   };
 
@@ -453,7 +555,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   signal.addEventListener('abort', () => {
     observer.disconnect();
     cancelFlight();
-    state.shown = null;
+    state.shown = blankScreen;
     sweep();
     wrapperDiv.remove();
     containerDiv.classList.remove('document-viewer-ts');
