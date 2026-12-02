@@ -102,3 +102,45 @@ export default () =>
 `renderDocument` returns a teardown function, and the React `Viewer` calls it on
 unmount: it cancels any in-flight page render, removes the resize listener and
 destroys the pdf.js document and its worker.
+
+### Page API
+
+Both props are optional; a viewer given neither behaves as before.
+
+| React prop | Type | Meaning |
+| --- | --- | --- |
+| `page` | `number` | 1-based page to show. The viewer jumps to it whenever it changes. |
+| `onPageChange` | `(page: number) => void` | Called with the 1-based page once it is displayed (its text layer is in the DOM) after the first load, the prev/next buttons, the page-number input, arrow keys or a `page` change. A page that was requested but superseded before it rendered, and a redraw of the same page (zoom, resize), are not reported. A viewer that is hidden (zero width) renders nothing; it renders, and reports its page, once it is revealed. |
+
+```
+import React, { useState } from 'react'
+import { Viewer } from 'document-viewer-ts'
+export default () => {
+  const [page, setPage] = useState(1);
+  return <Viewer
+    documentId="doc-1"
+    documentUrl="https://example.com/doc.pdf"
+    workerSrc="PATH/TO/WORKER/pdf.worker.min.mjs"
+    page={page}
+    onPageChange={setPage}
+  />
+}
+```
+
+Out-of-range pages are clamped to `1..numPages`, matching the page-number input. A `page` that is not an integer (`NaN`, `2.5`) is ignored. A `page` given before the document finishes loading is applied once it has. Only PDFs have pages; other document types ignore both props.
+
+#### Vanilla JS
+
+`init` renders every `.viewer-container` with default options. To use the page API, render a container yourself with `renderDocumentWith(workerSrc, options)(container)`; `renderDocument(workerSrc)(container)` is the same without options:
+
+```
+import { goToPage, renderDocumentWith } from 'document-viewer-ts'
+
+const container = document.getElementById('doc-1');
+const teardown = renderDocumentWith(workerSrc, {
+  page: 3,                                  // optional initial page
+  onPageChange: (page) => console.log(page) // optional
+})(container);
+
+goToPage(container)(5); // jump later; same clamping rules
+```
