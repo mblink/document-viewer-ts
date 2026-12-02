@@ -69,6 +69,10 @@ type Box = {
   readonly dpr: number;
 };
 
+type Measure =
+  | { readonly tag: 'hidden' }
+  | { readonly tag: 'laidOut'; readonly box: Box };
+
 type RenderKey = Box & {
   readonly page: number;
   readonly zoom: number;
@@ -97,6 +101,7 @@ type ViewerState = {
   shown: Shown | null;
   flight: Flight | null;
   reported: number | null;
+  hidden: boolean;
 };
 
 type Phase =
@@ -198,11 +203,12 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   // The page box is laid out by CSS alone, from the container's width, the zoom
   // and the page's aspect ratio, so measuring it never depends on a paint. A
-  // box with no area is a hidden viewer.
-  const measureBox = (): Box | null => {
+  // box with no area, in either dimension, is a hidden viewer: this is the one
+  // place that says so.
+  const measure = (): Measure => {
     const width = pageContainer.offsetWidth;
     const height = pageContainer.offsetHeight;
-    return width === 0 || height === 0 ? null : { width, height, dpr: window.devicePixelRatio };
+    return width === 0 || height === 0 ? { tag: 'hidden' } : { tag: 'laidOut', box: { width, height, dpr: window.devicePixelRatio } };
   };
 
   const controller = new AbortController();
@@ -220,6 +226,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     shown: null,
     flight: null,
     reported: null,
+    hidden: false,
   };
   let phase: Phase = { tag: 'loading' };
   // Every page object a flight fetched and nothing has released yet.
@@ -305,8 +312,9 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     textLayerDiv.replaceChildren();
     sweep();
     shapeBox(natural);
-    const box = measureBox();
-    if (box === null) throw new Hidden();
+    const measured = measure();
+    if (measured.tag === 'hidden') throw new Hidden();
+    const box = measured.box;
     flight.key = { ...flight.key, ...box };
     const bitmap = fittedBitmap(box);
     const viewport = pdfPage.getViewport({ scale: box.width / natural.width });
@@ -324,38 +332,38 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   const run = async (pdfDocument: PDFDocumentProxy, flight: Flight): Promise<void> => {
     const isCurrent = () => !signal.aborted && state.flight === flight;
-    // Checked synchronously where an await resumes: a check made inside a
-    // helper promise leaves microtasks between it and the resumption.
-    const stillCurrent = () => {
-      if (!isCurrent()) throw new Superseded();
-    };
-    // Checked where an await resumes and before pdf work starts, so a viewer
-    // hidden since the request does none.
-    const stillLaidOut = (): Box => {
-      const box = measureBox();
-      if (box === null) throw new Hidden();
-      return box;
-    };
+    // Every await in a flight resumes through here, so the flight is checked
+    // for currency and layout in the same synchronous step that continues it:
+    // a check made in a separate microtask leaves room for a navigation to
+    // cancel the flight and the stale one still to start pdf work. A flight
+    // that is superseded or hidden throws into the funnel below.
+    const resume = <A>(p: Promise<A>, next: (a: A) => Promise<void> | undefined): Promise<void> =>
+      p.then((a) => {
+        if (!isCurrent()) throw new Superseded();
+        if (measure().tag === 'hidden') throw new Hidden();
+        return next(a);
+      });
     let failed = false;
     try {
-      const pdfPage = await pdfDocument.getPage(flight.key.page);
-      adopt(flight, pdfPage);
-      await canvasFree;
-      stillCurrent();
-      stillLaidOut();
-      const natural = pdfPage.getViewport({ scale: 1 });
-      await paint(flight, pdfPage, natural).promise;
-      stillCurrent();
-      stillLaidOut();
-      const textContent = await pdfPage.getTextContent();
-      stillCurrent();
-      stillLaidOut();
-      const scale = flight.key.width / natural.width;
-      (containerDiv as HTMLElement).style.setProperty('--scale-factor', `${scale}`);
-      const textLayer = await scaleTextLayer(textContent, pdfPage, scale, layerSlot);
-      stillCurrent();
-      textLayerDiv.replaceChildren(textLayer);
-      show(flight, { key: flight.key, pdfPage });
+      await resume(
+        pdfDocument.getPage(flight.key.page).then((pdfPage) => {
+          adopt(flight, pdfPage);
+          return pdfPage;
+        }),
+        (pdfPage) => resume(canvasFree, () => {
+          const natural = pdfPage.getViewport({ scale: 1 });
+          return resume(paint(flight, pdfPage, natural).promise, () =>
+            resume(pdfPage.getTextContent(), (textContent) => {
+              const scale = flight.key.width / natural.width;
+              (containerDiv as HTMLElement).style.setProperty('--scale-factor', `${scale}`);
+              return resume(scaleTextLayer(textContent, pdfPage, scale, layerSlot), (textLayer) => {
+                textLayerDiv.replaceChildren(textLayer);
+                show(flight, { key: flight.key, pdfPage });
+                return undefined;
+              });
+            }));
+        }),
+      );
     } catch (err) {
       if (!isCurrent()) return;
       if (err instanceof Hidden) {
@@ -375,17 +383,21 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   // Runs after every event that can change what should be on screen and
   // compares the paint the current measurements ask for with the one on screen,
-  // so it needs no memory of earlier attempts. A viewer measuring zero re-arms
-  // the observer, whose next notification is then the first non-zero
-  // measurement even if the box was hidden and revealed between two frames.
+  // so it needs no memory of earlier attempts. A viewer that has just become
+  // hidden re-arms the observer, whose next notification is then the first
+  // non-zero measurement even if the box was hidden and revealed between two
+  // frames.
   const reconcile = () => {
     if (signal.aborted || phase.tag === 'loading') return;
     if (state.flight !== null && state.flight.key.page !== state.requested) cancelFlight();
-    const box = measureBox();
-    if (box === null) {
-      if (pageContainer.offsetWidth === 0 && pageContainer.offsetHeight === 0) rearm();
+    const measured = measure();
+    if (measured.tag === 'hidden') {
+      if (!state.hidden && !delivering.now) rearm();
+      state.hidden = true;
       return;
     }
+    state.hidden = false;
+    const box = measured.box;
     const want: RenderKey = { ...box, page: state.requested, zoom: currentZoom() };
     if (state.shown !== null && sameKey(state.shown.key, want)) return;
     if (state.flight !== null && sameKey(state.flight.key, want)) return;
@@ -406,14 +418,25 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   // The page box and the container are observed for the viewer's lifetime: a
   // window listener misses a tab, accordion or modal revealing the container.
-  const observer = new ResizeObserver(reconcile);
+  // A notification already reports the size the observer last saw, so a
+  // zero measured while one is being delivered needs no re-arm, and observing
+  // during delivery would only raise a ResizeObserver loop error.
+  const delivering = { now: false };
+  const observer = new ResizeObserver(() => {
+    delivering.now = true;
+    try {
+      reconcile();
+    } finally {
+      delivering.now = false;
+    }
+  });
   const observe = () => {
     observer.observe(containerDiv);
     observer.observe(pageContainer);
   };
-  // Observing a box delivers its current size if it has any, so re-observing
-  // turns "it is visible now" into a notification instead of waiting for a
-  // change nothing may report.
+  // Observing a box delivers its current size, so re-observing turns "it is
+  // visible now" into a notification instead of waiting for a change nothing
+  // may report.
   const rearm = () => {
     observer.unobserve(pageContainer);
     observer.observe(pageContainer);
