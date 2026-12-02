@@ -264,6 +264,25 @@ const runScenario = async (arg: {
   host.id = 'model-host';
   document.body.append(host);
 
+  // Armed before the viewer mounts and read through every record, so a custom
+  // property written and removed between two checks still shows.
+  const customWrites = new Set<string>();
+  const noteCustom = (style: string | null) => {
+    (style ?? '').match(/--[^:;\s]+(?=\s*:)/g)?.forEach((name) => { customWrites.add(name); });
+  };
+  const styleWatch = new MutationObserver((records) => {
+    records.forEach((r) => {
+      if (r.target instanceof HTMLElement && r.target.id === 'model') noteCustom(r.oldValue);
+    });
+  });
+  styleWatch.observe(host, { subtree: true, attributes: true, attributeFilter: ['style'], attributeOldValue: true });
+  const settleStyleWrites = () => {
+    styleWatch.takeRecords().forEach((r) => {
+      if (r.target instanceof HTMLElement && r.target.id === 'model') noteCustom(r.oldValue);
+    });
+    noteCustom(document.getElementById('model')?.getAttribute('style') ?? null);
+  };
+
   const startEvents = h.pdfEvents().length;
   const reported: number[] = [];
   const transient: string[] = [];
@@ -602,6 +621,11 @@ const runScenario = async (arg: {
   }
   document.querySelectorAll('style[data-model-rule]').forEach((s) => { s.remove(); });
   if (!life.torn) teardown();
+  await sleep(50);
+  await frame();
+  settleStyleWrites();
+  styleWatch.disconnect();
+  if (wants('host-props') && customWrites.size > 0) out.push(`the viewer wrote ${Array.from(customWrites).join(', ')} onto the caller's container during the run`);
   host.remove();
   await sleep(50);
   await frame();
