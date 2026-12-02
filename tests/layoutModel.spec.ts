@@ -32,7 +32,7 @@ type CallbackId = `cb#${number}`;
 type DeliveredKind = `delivered:${Point}:${number}:${'collapsed' | 'visible'}`;
 type HoldStepKind = `ready:${Point}:${number}` | DeliveredKind;
 type ActionStepKind =
-  | DeliveredKind
+  | `delivered:render:${number}:visible`
   | `goTo:${number}`
   | `zoom:${number}`
   | `width:${number}`
