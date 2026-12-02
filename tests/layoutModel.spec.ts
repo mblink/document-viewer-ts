@@ -597,7 +597,7 @@ const faultsOf = async (page: Page, fixed: Fixture, errors: string[], scenario: 
     texts: fixed.texts,
     pageWidth: fixed.pageWidth,
     checks,
-    oversample: 1,
+    oversample: 2.5 * (96 / 72),
   });
   return checks.includes('errors') ? [...outcome.violations, ...new Set([...outcome.errors, ...errors])] : outcome.violations;
 };

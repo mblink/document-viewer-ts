@@ -38,9 +38,14 @@ type Bitmap = {
 
 const pdfToCssPixels = 96 / 72;
 
+// The bitmap is never sampled coarser than 2.5 times pdf.js's CSS-pixel scale,
+// so pinch-zoom and print stay sharp on a 1x display.
+const minBitmapScale = 2.5 * pdfToCssPixels;
+
 const fittedBitmap = (box: Box): Bitmap => {
-  const width = box.width * box.dpr;
-  const height = box.height * box.dpr;
+  const bitmapScale = Math.max(box.dpr, minBitmapScale);
+  const width = box.width * bitmapScale;
+  const height = box.height * bitmapScale;
   const fit = Math.min(1, Math.sqrt(maxCanvasPixels / (width * height)), maxCanvasDim / width, maxCanvasDim / height);
   const round = fit === 1 ? Math.round : Math.floor;
   return { width: Math.max(1, round(width * fit)), height: Math.max(1, round(height * fit)) };
