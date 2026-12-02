@@ -165,7 +165,7 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
 // released at varied points, one-axis collapses restored within a frame,
 // persistent hiding and each consumer rule, whatever the generator draws.
 // Each declares the steps it claims to exercise, in order, and fails when the
-// run did not take them.
+// run did not observe them.
 const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() => {
   const vanilla = (declared: FixedScenario['declared'], actions: ReadonlyArray<Action>): FixedScenario =>
     ({ mode: 'vanilla', initial: undefined, actions, declared });
@@ -340,11 +340,10 @@ const runScenario = async (arg: {
   const transient: string[] = [];
   const unreached: string[] = [];
   const steps: Step[] = [];
-  const note = (step: Step) => { steps.push(step); };
   const deliveredPoint: Readonly<Record<string, Point | undefined>> = { gotPage: 'getPage', gotText: 'getTextContent', painted: 'render' };
   const stopWatching = h.watchPdfEvents((e) => {
     const point = deliveredPoint[e.kind];
-    if (point !== undefined) note(`delivered:${point}:${e.page}:${e.hidden ? 'collapsed' : 'visible'}`);
+    if (point !== undefined) steps.push(`delivered:${point}:${e.page}:${e.hidden ? 'collapsed' : 'visible'}`);
   });
   const unmet = (declared: ReadonlyArray<Step>): ReadonlyArray<string> => {
     const from = { at: 0 };
@@ -357,7 +356,7 @@ const runScenario = async (arg: {
       return [steps.includes(d) ? `declared step happened out of the declared order: ${d}` : `declared step did not happen: ${d}`];
     });
   };
-  const life = { torn: false };
+  const life = { torn: false, over: false };
   const levelEl = (level: Level): HTMLElement | null => {
     const root = document.getElementById('model');
     if (root === null) return null;
@@ -369,6 +368,54 @@ const runScenario = async (arg: {
       case 'pageHeight': return root.querySelector<HTMLElement>('.page-container');
     }
   };
+  // The only way a step is recorded besides the viewer's own pdf events: the
+  // probe reads the effect off the page, so a step that was only dispatched
+  // never appears. 'now' reads once, right after the dispatch; 'within' keeps
+  // reading for up to 5s, for an effect that needs the viewer to catch up.
+  // Only scenarios that declare steps are observed, so the randomized runs lay
+  // the page out exactly as before.
+  const observe = (step: Step, holds: () => boolean, patience: 'now' | 'within'): void => {
+    if (scenario.declared === undefined) return;
+    if (holds()) {
+      steps.push(step);
+      return;
+    }
+    if (patience === 'now') return;
+    const deadline = Date.now() + 5000;
+    const poll = () => {
+      if (life.over) return;
+      if (holds()) {
+        steps.push(step);
+        return;
+      }
+      if (Date.now() < deadline) setTimeout(poll, 10);
+    };
+    setTimeout(poll, 10);
+  };
+  const rendered = (el: HTMLElement | null): boolean => el !== null && el.getClientRects().length > 0;
+  const collapsed = (level: Level): boolean => {
+    const el = levelEl(level);
+    if (el === null) return false;
+    switch (level) {
+      case 'container':
+      case 'wrapper':
+      case 'page': return !rendered(el);
+      case 'pageWidth': return el.offsetWidth === 0;
+      case 'pageHeight': return el.offsetHeight === 0;
+    }
+  };
+  const laidOut = (level: Level): boolean => {
+    const el = levelEl(level);
+    if (el === null) return false;
+    switch (level) {
+      case 'container':
+      case 'wrapper':
+      case 'page': return rendered(el);
+      case 'pageWidth': return el.offsetWidth > 0;
+      case 'pageHeight': return el.offsetHeight > 0;
+    }
+  };
+  const pageInput = (): HTMLInputElement | null => levelEl('container')?.querySelector<HTMLInputElement>('input.page-number-input') ?? null;
   // The request in effect: what the viewer has been asked for by the last
   // call or committed prop, which is what any report made now must match.
   const inEffect = { page: Number.isInteger(scenario.initial) ? scenario.initial ?? 1 : 1 };
@@ -425,10 +472,9 @@ const runScenario = async (arg: {
     teardown = mounted.unmount;
   }
 
-  const setHidden = (level: Level, hidden: boolean) => {
+  const applyHidden = (level: Level, hidden: boolean) => {
     const el = levelEl(level);
     if (el === null) return;
-    note(`${hidden ? 'hide' : 'show'}:${level}`);
     switch (level) {
       case 'container':
       case 'wrapper':
@@ -446,11 +492,35 @@ const runScenario = async (arg: {
     }
   };
 
+  const setHidden = (level: Level, hidden: boolean) => {
+    applyHidden(level, hidden);
+    observe(`${hidden ? 'hide' : 'show'}:${level}`, () => hidden ? collapsed(level) : laidOut(level), 'now');
+  };
+
   const ruleCss: Record<Rule, string> = {
     width60: '.document-viewer-ts .wrapper { width: 60%; }',
     contentSized: '.document-viewer-ts .wrapper { width: auto; max-width: 420px; margin-inline: auto; }',
     canvasMaxWidth0: '.document-viewer-ts canvas { max-width: 0; }',
     inheritedProps: '#model-host, #model { --page-aspect: auto; --page-width: 0px; --dvts-page-aspect: auto; --dvts-page-width: 0px; }',
+  };
+  const ruleTakesEffect: Record<Rule, () => boolean> = {
+    width60: () => {
+      const wrapper = levelEl('wrapper');
+      const parent = wrapper?.parentElement;
+      return wrapper !== null && parent !== null && parent !== undefined && Math.abs(wrapper.offsetWidth - 0.6 * parent.clientWidth) <= 1;
+    },
+    contentSized: () => {
+      const wrapper = levelEl('wrapper');
+      return wrapper !== null && getComputedStyle(wrapper).maxWidth === '420px';
+    },
+    canvasMaxWidth0: () => {
+      const canvas = levelEl('container')?.querySelector('canvas');
+      return canvas !== null && canvas !== undefined && getComputedStyle(canvas).maxWidth === '0px';
+    },
+    inheritedProps: () => {
+      const root = levelEl('container');
+      return root !== null && getComputedStyle(root).getPropertyValue('--dvts-page-width').trim() === '0px';
+    },
   };
   const setRule = (rule: Rule, on: boolean) => {
     const existing = document.querySelector(`style[data-model-rule="${rule}"]`);
@@ -493,14 +563,16 @@ const runScenario = async (arg: {
         return sleep(a.ms);
       case 'hop':
         return Array.from({ length: a.n }).reduce<Promise<void>>((p) => p.then(() => undefined), Promise.resolve());
-      case 'goTo':
+      case 'goTo': {
+        const before = requested;
         if (Number.isInteger(a.page)) {
           requested = a.page;
           inEffect.page = a.page;
         }
         h.goToPage(document.getElementById('model') ?? host)(a.page);
-        note(`goTo:${a.page}`);
+        observe(`goTo:${a.page}`, () => Number.isInteger(a.page) && a.page !== before && pageInput()?.value === `${clampPage(a.page)}`, 'within');
         return undefined;
+      }
       case 'prop': {
         if (scenario.mode !== 'react' || life.torn) return undefined;
         // A prop only asks the viewer for a page when its value changes.
@@ -521,7 +593,7 @@ const runScenario = async (arg: {
           if (select === null) return;
           select.value = `${a.percent}`;
           select.dispatchEvent(new Event('change'));
-          note(`zoom:${a.percent}`);
+          observe(`zoom:${a.percent}`, () => select.value === `${a.percent}` && levelEl('page')?.style.width === `${a.percent}%`, 'now');
         };
         if (!a.wait) {
           apply();
@@ -531,9 +603,10 @@ const runScenario = async (arg: {
       }
       case 'width': {
         const el = document.getElementById('model');
+        const px = a.px;
         if (el !== null) {
-          el.style.width = a.px === null ? '' : `${a.px}px`;
-          if (a.px !== null) note(`width:${a.px}`);
+          el.style.width = px === null ? '' : `${px}px`;
+          if (px !== null) observe(`width:${px}`, () => getComputedStyle(el).width === `${px}px`, 'now');
         }
         return undefined;
       }
@@ -552,7 +625,7 @@ const runScenario = async (arg: {
         return sleep(0).then(() => { setHidden(a.level, false); });
       case 'css':
         setRule(a.rule, a.on);
-        if (a.on) note(`css:${a.rule}`);
+        if (a.on) observe(`css:${a.rule}`, ruleTakesEffect[a.rule], 'within');
         return undefined;
       case 'hold': {
         const key = `${a.point}:${a.page}`;
@@ -566,7 +639,9 @@ const runScenario = async (arg: {
         const from = heldFrom.get(`${a.point}:${a.page}`) ?? startEvents;
         return until(`${a.point}(${a.page}) reaching its hold`, () =>
           h.pdfEvents().slice(from).some((e) => e.kind === reachKind[a.point] && e.page === a.page))
-          .then((reached) => { if (reached) note(`ready:${a.point}:${a.page}`); });
+          .then((reached) => {
+            if (reached) observe(`ready:${a.point}:${a.page}`, () => h.pdfEvents().slice(from).some((e) => e.kind === reachKind[a.point] && e.page === a.page), 'now');
+          });
       }
       case 'painted':
         return until(`page ${a.page} painting`, () =>
@@ -609,16 +684,18 @@ const runScenario = async (arg: {
             consumer.calls += 1;
             const wrapper = levelEl('wrapper');
             const root = document.getElementById('model');
-            if (consumer.calls > 6 || wrapper === null || root === null || wrapper.getClientRects().length === 0) return;
+            if (consumer.calls > 6 || wrapper === null || root === null) return;
+            if (!rendered(wrapper)) return;
             wrapper.style.display = 'none';
-            note(`consumer:${a.target}:hide`);
+            observe(`consumer:${a.target}:hide`, () => !rendered(wrapper), 'now');
             requested = (requested % numPages) + 1;
             inEffect.page = requested;
-            h.goToPage(root)(requested);
-            note(`consumer:${a.target}:navigate`);
+            const asked = requested;
+            h.goToPage(root)(asked);
+            observe(`consumer:${a.target}:navigate`, () => pageInput()?.value === `${clampPage(asked)}`, 'within');
             queueMicrotask(() => {
               wrapper.style.display = '';
-              note(`consumer:${a.target}:reveal`);
+              observe(`consumer:${a.target}:reveal`, () => rendered(wrapper), 'now');
             });
           });
           observer.observe(target);
@@ -656,7 +733,7 @@ const runScenario = async (arg: {
 
   releaseAll();
   consumer.observer?.disconnect();
-  (['container', 'wrapper', 'page', 'pageWidth', 'pageHeight'] as const).forEach((l) => { setHidden(l, false); });
+  (['container', 'wrapper', 'page', 'pageWidth', 'pageHeight'] as const).forEach((l) => { applyHidden(l, false); });
 
   const expected = clampPage(requested);
   const dpr = window.devicePixelRatio;
@@ -735,6 +812,7 @@ const runScenario = async (arg: {
   }
 
   stopWatching();
+  life.over = true;
   const out = [...last, ...unreached, ...unmet(scenario.declared ?? [])];
   const events = h.pdfEvents().slice(startEvents);
   if (wants('hidden-work')) {
