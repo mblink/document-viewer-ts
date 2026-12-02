@@ -21,6 +21,8 @@ type Action =
   | { readonly kind: 'hold'; readonly point: Point; readonly page: number }
   | { readonly kind: 'release'; readonly point: Point; readonly page: number }
   | { readonly kind: 'race'; readonly level: Level; readonly point: Point; readonly page: number; readonly hops: number; readonly order: 'hide-first' | 'release-first' | 'goto' }
+  | { readonly kind: 'reached'; readonly point: Point; readonly page: number }
+  | { readonly kind: 'painted'; readonly page: number }
   | { readonly kind: 'consumerObserver'; readonly target: 'page' | 'host' }
   | { readonly kind: 'teardown' };
 
@@ -85,6 +87,8 @@ const detail = (a: Action): string => {
     case 'release': return `${a.kind}:${a.point}`;
     case 'race': return `race:${a.order}`;
     case 'consumerObserver': return `consumerObserver:${a.target}`;
+    case 'reached': return `reached:${a.point}`;
+    case 'painted':
     case 'wait':
     case 'hop':
     case 'goTo':
@@ -158,30 +162,32 @@ const exampleScenarios: ReadonlyArray<Scenario> = !withExamples ? [] : (() => {
   const css = (rule: Rule, on = true): Action => ({ kind: 'css', rule, on });
   const goTo = (page: number): Action => ({ kind: 'goTo', page });
   const held = (point: Point, page: number, between: ReadonlyArray<Action>): ReadonlyArray<Action> =>
-    [hold(point, page), goTo(page), wait(250), ...between, release(point, page), wait(250)];
+    [hold(point, page), goTo(page), reached(point, page), ...between, release(point, page), wait(250)];
+  const reached = (point: Point, page: number): Action => ({ kind: 'reached', point, page });
+  const painted = (page: number): Action => ({ kind: 'painted', page });
   const settle = wait(250);
   return [
-    vanilla([wait(250), hide('container'), wait(200), show('container'), settle]),
-    vanilla([wait(250), hide('page'), wait(200), show('page'), settle]),
+    vanilla([painted(1), hide('container'), wait(200), show('container'), settle]),
+    vanilla([painted(1), hide('page'), wait(200), show('page'), settle]),
     react([hide('wrapper'), wait(200), show('wrapper'), settle]),
     ...points.map((point) => vanilla(held(point, 2, [goTo(3), release(point, 3)]))),
     react(held('getTextContent', 3, [hide('page'), wait(120), show('page')])),
     ...(['pageHeight', 'pageWidth'] as const).flatMap((axis) =>
       (['getPage', 'getTextContent', 'render'] as const).map((point) =>
-        vanilla([hold(point, 2), goTo(2), wait(250), hide(axis), release(point, 2), hop(21), show(axis), settle]))),
+        vanilla([hold(point, 2), goTo(2), reached(point, 2), hide(axis), release(point, 2), hop(21), show(axis), settle]))),
     ...[1, 3, 8].map((n) =>
-      vanilla([hold('getTextContent', 1), wait(250), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page'), settle])),
+      vanilla([hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page'), settle])),
     ...[1, 3].map((n) =>
-      react([hold('getTextContent', 1), wait(250), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight'), settle])),
-    vanilla([wait(250), { kind: 'consumerObserver', target: 'page' }, wait(250), settle]),
-    vanilla([wait(250), { kind: 'consumerObserver', target: 'host' }, wait(250), settle]),
+      react([hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight'), settle])),
+    vanilla([painted(1), { kind: 'consumerObserver', target: 'page' }, wait(250), settle]),
+    vanilla([painted(1), { kind: 'consumerObserver', target: 'host' }, wait(250), settle]),
     react([{ kind: 'consumerObserver', target: 'page' }, wait(250), hide('wrapper'), wait(120), show('wrapper'), settle]),
     vanilla([css('width60'), wait(250), goTo(2), settle]),
     vanilla([css('contentSized'), wait(250), { kind: 'zoom', percent: 300 }, settle]),
     vanilla([css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
     react([css('inheritedProps'), wait(250), goTo(2), settle]),
     vanilla([css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), { kind: 'zoom', percent: 50 }, settle]),
-    react([hold('render', 2), css('width60'), goTo(2), wait(200), hide('container'), release('render', 2), show('container'), settle]),
+    react([hold('render', 2), css('width60'), goTo(2), reached('render', 2), hide('container'), release('render', 2), show('container'), settle]),
   ];
 })();
 
@@ -207,6 +213,8 @@ const describeAction = (a: Action): string => {
     case 'css': return `${a.on ? 'add' : 'remove'} consumer rule ${a.rule}`;
     case 'hold': return `hold ${a.point}(${a.page})`;
     case 'release': return `release ${a.point}(${a.page})`;
+    case 'reached': return `wait until ${a.point}(${a.page}) is held by the viewer`;
+    case 'painted': return `wait until page ${a.page} is painted`;
     case 'race':
       if (a.order === 'goto') return `release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, goToPage(${a.page + 1})`;
       return a.order === 'hide-first'
@@ -286,6 +294,7 @@ const runScenario = async (arg: {
   const startEvents = h.pdfEvents().length;
   const reported: number[] = [];
   const transient: string[] = [];
+  const unreached: string[] = [];
   const life = { torn: false };
   const levelEl = (level: Level): HTMLElement | null => {
     const root = document.getElementById('model');
@@ -393,6 +402,19 @@ const runScenario = async (arg: {
     document.head.append(style);
   };
 
+  const reachKind: Record<Point, 'getPage' | 'textReady' | 'render'> = { getPage: 'getPage', getTextContent: 'textReady', render: 'render' };
+  const heldFrom = new Map<string, number>();
+  const until = async (what: string, done: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 5000;
+    while (!done()) {
+      if (Date.now() > deadline) {
+        unreached.push(`${what} never happened`);
+        return;
+      }
+      await sleep(10);
+    }
+  };
+
   const releases = new Map<string, () => void>();
   const releaseAll = () => {
     releases.forEach((release) => { release(); });
@@ -458,9 +480,20 @@ const runScenario = async (arg: {
         return undefined;
       case 'hold': {
         const key = `${a.point}:${a.page}`;
-        if (!releases.has(key)) releases.set(key, h.hold(a.point, a.page));
+        if (!releases.has(key)) {
+          releases.set(key, h.hold(a.point, a.page));
+          heldFrom.set(key, h.pdfEvents().length);
+        }
         return undefined;
       }
+      case 'reached': {
+        const from = heldFrom.get(`${a.point}:${a.page}`) ?? startEvents;
+        return until(`${a.point}(${a.page}) reaching its hold`, () =>
+          h.pdfEvents().slice(from).some((e) => e.kind === reachKind[a.point] && e.page === a.page));
+      }
+      case 'painted':
+        return until(`page ${a.page} painting`, () =>
+          h.pdfEvents().slice(startEvents).some((e) => e.kind === 'painted' && e.page === a.page && !e.hidden));
       case 'release': {
         const key = `${a.point}:${a.page}`;
         releases.get(key)?.();
@@ -605,7 +638,7 @@ const runScenario = async (arg: {
     settled = last.length === 0 ? settled + 1 : 0;
   }
 
-  const out = [...last];
+  const out = [...last, ...unreached];
   const events = h.pdfEvents().slice(startEvents);
   if (wants('hidden-work')) {
     const bad = events.filter((e) => e.hidden && (e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText'));
