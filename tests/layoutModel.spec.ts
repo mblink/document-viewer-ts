@@ -1,6 +1,6 @@
-import type {} from '../example/example.js';
 import * as fc from 'fast-check';
 import { Page, test } from '@playwright/test';
+import type { HoldId } from '../example/example.js';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 type Level = 'container' | 'wrapper' | 'page' | 'pageWidth' | 'pageHeight';
@@ -26,17 +26,31 @@ type Action =
   | { readonly kind: 'consumerObserver'; readonly target: 'page' | 'host'; readonly wait: boolean }
   | { readonly kind: 'teardown' };
 
-type Step =
-  | `ready:${Point}:${number}`
-  | `delivered:${Point}:${number}:${'collapsed' | 'visible'}`
+type ActionId = `a${number}`;
+type CallbackId = `cb#${number}`;
+
+type DeliveredKind = `delivered:${Point}:${number}:${'collapsed' | 'visible'}`;
+type HoldStepKind = `ready:${Point}:${number}` | DeliveredKind;
+type ActionStepKind =
+  | DeliveredKind
   | `goTo:${number}`
   | `zoom:${number}`
   | `width:${number}`
   | `hide:${Level}`
   | `show:${Level}`
   | `css:${Rule}`
-  | `held:${Level}`
-  | `consumer:${'page' | 'host'}:${'hide' | 'navigate' | 'reveal' | 'guarded'}`;
+  | `held:${Level}`;
+type CallbackStepKind = `consumer:${'page' | 'host'}:${'hide' | 'navigate' | 'reveal' | 'guarded'}`;
+
+// A step is its kind and the id of the cause that produced it: a hold for what
+// a held pdf call does, an action for what a layout or request action leaves
+// on the page (a `painted` action for a delivery nobody held), a consumer
+// callback for what that one invocation did. A declared step is satisfied only
+// by the same step from the same cause.
+type Step =
+  | `${HoldStepKind}@${HoldId}`
+  | `${ActionStepKind}@${ActionId}`
+  | `${CallbackStepKind}@${CallbackId}`;
 
 type Scenario = {
   readonly mode: 'vanilla' | 'react';
@@ -168,16 +182,18 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
 // Run first on every execution, so every CI run covers held pdf calls
 // released at varied points, one-axis collapses restored within a frame,
 // persistent hiding and each consumer rule, whatever the generator draws.
-// Each declares the steps it claims to exercise, in order, and fails when the
-// run did not observe them.
+// Each declares the steps it claims to exercise, in order, each against the
+// cause that must produce it: `aN` is the Nth action of the scenario,
+// `hold#N` the hold that action N places, `cb#N` the Nth invocation of the
+// consumer's observer. It fails when the run did not observe them.
 const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() => {
   const vanilla = (declared: FixedScenario['declared'], actions: ReadonlyArray<Action>): FixedScenario =>
     ({ mode: 'vanilla', initial: undefined, actions, declared });
   const react = (declared: FixedScenario['declared'], actions: ReadonlyArray<Action>): FixedScenario =>
     ({ mode: 'react', initial: 1, actions, declared });
   const consumer = (target: 'page' | 'host'): Action => ({ kind: 'consumerObserver', target, wait: true });
-  const consumerSteps = (target: 'page' | 'host'): readonly [Step, Step, Step] =>
-    [`consumer:${target}:hide`, `consumer:${target}:navigate`, `consumer:${target}:reveal`];
+  const consumerSteps = (target: 'page' | 'host', on: CallbackId): readonly [Step, Step, Step] =>
+    [`consumer:${target}:hide@${on}`, `consumer:${target}:navigate@${on}`, `consumer:${target}:reveal@${on}`];
   const wait = (ms: number): Action => ({ kind: 'wait', ms });
   const hop = (n: number): Action => ({ kind: 'hop', n });
   const hold = (point: Point, page: number): Action => ({ kind: 'hold', point, page });
@@ -186,50 +202,55 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
   const show = (level: Level): Action => ({ kind: 'show', level });
   const css = (rule: Rule, on = true): Action => ({ kind: 'css', rule, on });
   const goTo = (page: number): Action => ({ kind: 'goTo', page });
-  const held = (point: Point, page: number, between: ReadonlyArray<Action>): ReadonlyArray<Action> =>
-    [hold(point, page), goTo(page), reached(point, page), ...between, release(point, page), wait(250)];
+  const zoom = (percent: number): Action => ({ kind: 'zoom', percent, wait: true });
   const reached = (point: Point, page: number): Action => ({ kind: 'reached', point, page });
   const painted = (page: number): Action => ({ kind: 'painted', page });
   const settle = wait(250);
   return [
-    vanilla(['delivered:render:1:visible', 'hide:container', 'show:container'], [painted(1), hide('container'), wait(200), show('container'), settle]),
-    vanilla(['delivered:render:1:visible', 'hide:page', 'show:page'], [painted(1), hide('page'), wait(200), show('page'), settle]),
-    react(['hide:wrapper', 'show:wrapper'], [hide('wrapper'), wait(200), show('wrapper'), settle]),
-    ...points.map((point) => vanilla([`ready:${point}:2`, 'goTo:3'], held(point, 2, [goTo(3), release(point, 3)]))),
-    react(['ready:getTextContent:3', 'hide:page', 'show:page'], held('getTextContent', 3, [hide('page'), wait(120), show('page')])),
+    vanilla(['delivered:render:1:visible@a1', 'hide:container@a2', 'show:container@a4'], [painted(1), hide('container'), wait(200), show('container'), settle]),
+    vanilla(['delivered:render:1:visible@a1', 'hide:page@a2', 'show:page@a4'], [painted(1), hide('page'), wait(200), show('page'), settle]),
+    react(['hide:wrapper@a1', 'show:wrapper@a3'], [hide('wrapper'), wait(200), show('wrapper'), settle]),
+    ...points.map((point) => vanilla(
+      [`ready:${point}:2@hold#1`, 'goTo:3@a4'],
+      [hold(point, 2), goTo(2), reached(point, 2), goTo(3), release(point, 3), release(point, 2), settle],
+    )),
+    react(
+      ['ready:getTextContent:3@hold#1', 'hide:page@a4', 'show:page@a6'],
+      [hold('getTextContent', 3), goTo(3), reached('getTextContent', 3), hide('page'), wait(120), show('page'), release('getTextContent', 3), settle],
+    ),
     ...(['pageHeight', 'pageWidth'] as const).flatMap((axis) =>
       points.map((point) =>
         vanilla(
-          [`ready:${point}:2`, `hide:${axis}`, `delivered:${point}:2:collapsed`, `show:${axis}`],
+          [`ready:${point}:2@hold#1`, `hide:${axis}@a4`, `delivered:${point}:2:collapsed@hold#1`, `show:${axis}@a7`],
           [hold(point, 2), goTo(2), reached(point, 2), hide(axis), release(point, 2), hop(21), show(axis), settle],
         ))),
     ...[1, 3, 8].map((n) =>
       vanilla(
-        ['ready:getTextContent:1', 'delivered:getTextContent:1:visible', 'hide:page', 'show:page'],
+        ['ready:getTextContent:1@hold#1', 'delivered:getTextContent:1:visible@hold#1', 'hide:page@a5', 'show:page@a7'],
         [hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page'), settle],
       )),
     ...[1, 3].map((n) =>
       react(
-        ['ready:getTextContent:1', 'delivered:getTextContent:1:visible', 'hide:pageHeight', 'show:pageHeight'],
+        ['ready:getTextContent:1@hold#1', 'delivered:getTextContent:1:visible@hold#1', 'hide:pageHeight@a5', 'show:pageHeight@a7'],
         [hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight'), settle],
       )),
-    vanilla(['delivered:render:1:visible', ...consumerSteps('page')], [painted(1), consumer('page'), settle]),
-    vanilla(['delivered:render:1:visible', ...consumerSteps('host')], [painted(1), consumer('host'), settle]),
-    react([...consumerSteps('page'), 'hide:wrapper', 'show:wrapper'], [consumer('page'), hide('wrapper'), wait(120), show('wrapper'), settle]),
+    vanilla(['delivered:render:1:visible@a1', ...consumerSteps('page', 'cb#1')], [painted(1), consumer('page'), settle]),
+    vanilla(['delivered:render:1:visible@a1', ...consumerSteps('host', 'cb#1')], [painted(1), consumer('host'), settle]),
+    react([...consumerSteps('page', 'cb#1'), 'hide:wrapper@a2', 'show:wrapper@a4'], [consumer('page'), hide('wrapper'), wait(120), show('wrapper'), settle]),
     vanilla(
-      ['ready:getTextContent:2', ...consumerSteps('page'), 'hide:wrapper', 'consumer:page:guarded', 'held:wrapper', 'show:wrapper'],
+      ['ready:getTextContent:2@hold#1', ...consumerSteps('page', 'cb#1'), 'hide:wrapper@a5', 'consumer:page:guarded@cb#2', 'held:wrapper@a5', 'show:wrapper@a5'],
       [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }, settle],
     ),
-    vanilla(['css:width60', 'goTo:2'], [css('width60'), wait(250), goTo(2), settle]),
-    vanilla(['css:contentSized', 'zoom:300'], [css('contentSized'), wait(250), { kind: 'zoom', percent: 300, wait: true }, settle]),
-    vanilla(['css:canvasMaxWidth0', 'goTo:2'], [css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
-    react(['css:inheritedProps', 'goTo:2'], [css('inheritedProps'), wait(250), goTo(2), settle]),
+    vanilla(['css:width60@a1', 'goTo:2@a3'], [css('width60'), wait(250), goTo(2), settle]),
+    vanilla(['css:contentSized@a1', 'zoom:300@a3'], [css('contentSized'), wait(250), zoom(300), settle]),
+    vanilla(['css:canvasMaxWidth0@a1', 'goTo:2@a3'], [css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
+    react(['css:inheritedProps@a1', 'goTo:2@a3'], [css('inheritedProps'), wait(250), goTo(2), settle]),
     vanilla(
-      ['css:inheritedProps', 'css:contentSized', 'css:canvasMaxWidth0', 'zoom:50'],
-      [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), { kind: 'zoom', percent: 50, wait: true }, settle],
+      ['css:inheritedProps@a1', 'css:contentSized@a2', 'css:canvasMaxWidth0@a3', 'zoom:50@a5'],
+      [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), zoom(50), settle],
     ),
     react(
-      ['css:width60', 'ready:render:2', 'hide:container', 'show:container', 'delivered:render:2:visible'],
+      ['css:width60@a2', 'ready:render:2@hold#1', 'hide:container@a5', 'show:container@a7', 'delivered:render:2:visible@hold#1'],
       [hold('render', 2), css('width60'), goTo(2), reached('render', 2), hide('container'), release('render', 2), show('container'), settle],
     ),
   ];
@@ -238,9 +259,9 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
 // Boxes whose bitmap passes pdf.js's size cap at 2x, so the clamp itself is
 // checked on every run.
 const cappedScenarios: ReadonlyArray<CappedScenario> = !withExamples ? [] : [
-  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['zoom:400'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }] },
-  { mode: 'react', initial: 2, mustCap: true, declared: ['css:contentSized', 'zoom:400', 'goTo:3'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
-  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['width:900', 'zoom:200'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['zoom:400@a2'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }] },
+  { mode: 'react', initial: 2, mustCap: true, declared: ['css:contentSized@a1', 'zoom:400@a2', 'goTo:3@a4'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['width:900@a1', 'zoom:200@a2'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }, { kind: 'wait', ms: 250 }] },
 ];
 
 const describeAction = (a: Action): string => {
@@ -280,7 +301,7 @@ const hideHow: Record<Level, string> = {
 const describeScenario = (s: Scenario): string =>
   [
     `${s.mode} viewer, initial page ${s.initial}`,
-    ...s.actions.map((a, i) => `  ${i + 1}. ${describeAction(a)}`),
+    ...s.actions.map((a, i) => `  a${i + 1}. ${describeAction(a)}`),
     ...(s.declared === undefined ? [] : [`  declared steps: ${s.declared.join(', ')}`]),
     ...(s.mustCap === undefined ? [] : ['  the uncapped bitmap must exceed the pixel cap']),
   ].join('\n');
@@ -345,10 +366,14 @@ const runScenario = async (arg: {
   const transient: string[] = [];
   const unreached: string[] = [];
   const steps: Step[] = [];
+  const recording = { open: true };
+  const actionStep = (id: ActionId, kind: ActionStepKind): Step => `${kind}@${id}`;
+  const holdStep = (id: HoldId, kind: HoldStepKind): Step => `${kind}@${id}`;
+  const callbackStep = (id: CallbackId, kind: CallbackStepKind): Step => `${kind}@${id}`;
   const deliveredPoint: Readonly<Record<string, Point | undefined>> = { gotPage: 'getPage', gotText: 'getTextContent', painted: 'render' };
   const stopWatching = h.watchPdfEvents((e) => {
     const point = deliveredPoint[e.kind];
-    if (point !== undefined) steps.push(`delivered:${point}:${e.page}:${e.hidden ? 'collapsed' : 'visible'}`);
+    if (point !== undefined && e.hold !== undefined && recording.open) steps.push(holdStep(e.hold, `delivered:${point}:${e.page}:${e.hidden ? 'collapsed' : 'visible'}`));
   });
   const unmet = (declared: ReadonlyArray<Step>): ReadonlyArray<string> => {
     const from = { at: 0 };
@@ -358,10 +383,10 @@ const runScenario = async (arg: {
         from.at = at + 1;
         return [];
       }
-      return [steps.includes(d) ? `declared step happened out of the declared order: ${d}` : `declared step did not happen: ${d}`];
+      return [steps.includes(d) ? `declared step happened out of the declared order: ${d}` : `declared step did not happen: ${d} (observed: ${steps.join(', ') || 'nothing'})`];
     });
   };
-  const life = { torn: false, over: false };
+  const life = { torn: false };
   const levelEl = (level: Level): HTMLElement | null => {
     const root = document.getElementById('model');
     if (root === null) return null;
@@ -373,22 +398,25 @@ const runScenario = async (arg: {
       case 'pageHeight': return root.querySelector<HTMLElement>('.page-container');
     }
   };
-  // The only way a step is recorded besides the viewer's own pdf events: the
+  // The only way a step is recorded besides a held call's own pdf events: the
   // probe reads the effect off the page, so a step that was only dispatched
-  // never appears. 'now' reads once, right after the dispatch; 'within' keeps
-  // reading for up to 5s, for an effect that needs the viewer to catch up.
-  // Only scenarios that declare steps are observed, so the randomized runs lay
-  // the page out exactly as before.
-  const observe = (step: Step, holds: () => boolean, patience: 'now' | 'within'): void => {
-    if (scenario.declared === undefined) return;
+  // never appears. 'now' reads once, right after the dispatch; `within` keeps
+  // reading, for up to 5s, for as long as its action's window is open (the
+  // next request for a request, the next toggle of the rule for a rule), for
+  // an effect that needs the viewer to catch up. Only scenarios that declare
+  // steps are observed, so the randomized runs lay the page out exactly as
+  // before. Nothing is recorded once the actions have ended.
+  const observe = (step: Step, holds: () => boolean, patience: 'now' | { readonly within: () => boolean }): void => {
+    if (scenario.declared === undefined || !recording.open) return;
     if (holds()) {
       steps.push(step);
       return;
     }
     if (patience === 'now') return;
+    const open = patience.within;
     const deadline = Date.now() + 5000;
     const poll = () => {
-      if (life.over) return;
+      if (!recording.open || !open()) return;
       if (holds()) {
         steps.push(step);
         return;
@@ -396,6 +424,12 @@ const runScenario = async (arg: {
       if (Date.now() < deadline) setTimeout(poll, 10);
     };
     setTimeout(poll, 10);
+  };
+  const requests = { n: 0 };
+  const startRequest = (): (() => boolean) => {
+    requests.n += 1;
+    const mine = requests.n;
+    return () => requests.n === mine;
   };
   const rendered = (el: HTMLElement | null): boolean => el !== null && el.getClientRects().length > 0;
   const collapsed = (level: Level): boolean => {
@@ -497,10 +531,10 @@ const runScenario = async (arg: {
     }
   };
 
-  const setHidden = (level: Level, hidden: boolean) => {
-    if (!hidden) observe(`held:${level}`, () => collapsed(level), 'now');
+  const setHidden = (id: ActionId, level: Level, hidden: boolean) => {
+    if (!hidden) observe(actionStep(id, `held:${level}`), () => collapsed(level), 'now');
     applyHidden(level, hidden);
-    observe(`${hidden ? 'hide' : 'show'}:${level}`, () => hidden ? collapsed(level) : laidOut(level), 'now');
+    observe(actionStep(id, `${hidden ? 'hide' : 'show'}:${level}`), () => hidden ? collapsed(level) : laidOut(level), 'now');
   };
 
   const ruleCss: Record<Rule, string> = {
@@ -541,8 +575,13 @@ const runScenario = async (arg: {
     document.head.append(style);
   };
 
+  const ruleGeneration = new Map<Rule, number>();
   const reachKind: Record<Point, 'pageReady' | 'textReady' | 'paintReady'> = { getPage: 'pageReady', getTextContent: 'textReady', render: 'paintReady' };
-  const heldFrom = new Map<string, number>();
+  const holdIds = new Map<string, HoldId>();
+  const released = new Set<HoldId>();
+  const deliveries: ReadonlyArray<string> = ['gotPage', 'gotText', 'painted'];
+  const holdEvents = (id: HoldId) => h.pdfEvents().slice(startEvents).filter((e) => e.hold === id);
+  const holdLive = (id: HoldId) => !released.has(id) && !holdEvents(id).some((e) => deliveries.includes(e.kind));
   const until = async (what: string, done: () => boolean): Promise<boolean> => {
     const deadline = Date.now() + 5000;
     while (!done()) {
@@ -556,6 +595,12 @@ const runScenario = async (arg: {
   };
 
   const releases = new Map<string, () => void>();
+  const releaseHold = (key: string) => {
+    releases.get(key)?.();
+    releases.delete(key);
+    const id = holdIds.get(key);
+    if (id !== undefined) released.add(id);
+  };
   const releaseAll = () => {
     releases.forEach((release) => { release(); });
     releases.clear();
@@ -563,20 +608,21 @@ const runScenario = async (arg: {
 
   // Only a wait, a hop or a transition yields; every other action runs in the
   // same task as the one before it.
-  const run = (a: Action): Promise<void> | undefined => {
+  const run = (a: Action, id: ActionId, holdId: HoldId): Promise<void> | undefined => {
     switch (a.kind) {
       case 'wait':
         return sleep(a.ms);
       case 'hop':
         return Array.from({ length: a.n }).reduce<Promise<void>>((p) => p.then(() => undefined), Promise.resolve());
       case 'goTo': {
-        const before = requested;
+        const from = pageInput()?.value;
+        const open = startRequest();
         if (Number.isInteger(a.page)) {
           requested = a.page;
           inEffect.page = a.page;
         }
         h.goToPage(document.getElementById('model') ?? host)(a.page);
-        observe(`goTo:${a.page}`, () => Number.isInteger(a.page) && a.page !== before && pageInput()?.value === `${clampPage(a.page)}`, 'within');
+        observe(actionStep(id, `goTo:${a.page}`), () => Number.isInteger(a.page) && pageInput()?.value !== from && pageInput()?.value === `${clampPage(a.page)}`, { within: open });
         return undefined;
       }
       case 'prop': {
@@ -584,6 +630,7 @@ const runScenario = async (arg: {
         // A prop only asks the viewer for a page when its value changes.
         const changed = !Object.is(a.page, propPage);
         if (changed) {
+          startRequest();
           propPage = a.page;
           if (Number.isInteger(a.page)) requested = a.page;
         }
@@ -599,7 +646,7 @@ const runScenario = async (arg: {
           if (select === null) return;
           select.value = `${a.percent}`;
           select.dispatchEvent(new Event('change'));
-          observe(`zoom:${a.percent}`, () => select.value === `${a.percent}` && levelEl('page')?.style.width === `${a.percent}%`, 'now');
+          observe(actionStep(id, `zoom:${a.percent}`), () => select.value === `${a.percent}` && levelEl('page')?.style.width === `${a.percent}%`, 'now');
         };
         if (!a.wait) {
           apply();
@@ -612,99 +659,107 @@ const runScenario = async (arg: {
         const px = a.px;
         if (el !== null) {
           el.style.width = px === null ? '' : `${px}px`;
-          if (px !== null) observe(`width:${px}`, () => getComputedStyle(el).width === `${px}px`, 'now');
+          if (px !== null) observe(actionStep(id, `width:${px}`), () => getComputedStyle(el).width === `${px}px`, 'now');
         }
         return undefined;
       }
       case 'hide':
-        setHidden(a.level, true);
+        setHidden(id, a.level, true);
         return undefined;
       case 'show':
-        setHidden(a.level, false);
+        setHidden(id, a.level, false);
         return undefined;
       case 'flicker':
-        setHidden(a.level, true);
+        setHidden(id, a.level, true);
         if (a.across === 'sync') {
-          setHidden(a.level, false);
+          setHidden(id, a.level, false);
           return undefined;
         }
-        return sleep(0).then(() => { setHidden(a.level, false); });
-      case 'css':
+        return sleep(0).then(() => { setHidden(id, a.level, false); });
+      case 'css': {
+        const generation = (ruleGeneration.get(a.rule) ?? 0) + 1;
+        ruleGeneration.set(a.rule, generation);
         setRule(a.rule, a.on);
-        if (a.on) observe(`css:${a.rule}`, ruleTakesEffect[a.rule], 'within');
+        if (a.on) observe(actionStep(id, `css:${a.rule}`), ruleTakesEffect[a.rule], { within: () => ruleGeneration.get(a.rule) === generation });
         return undefined;
+      }
       case 'hold': {
         const key = `${a.point}:${a.page}`;
         if (!releases.has(key)) {
-          releases.set(key, h.hold(a.point, a.page));
-          heldFrom.set(key, h.pdfEvents().length);
+          releases.set(key, h.hold(a.point, a.page, holdId));
+          holdIds.set(key, holdId);
         }
         return undefined;
       }
       case 'reached': {
-        const from = heldFrom.get(`${a.point}:${a.page}`) ?? startEvents;
-        return until(`${a.point}(${a.page}) reaching its hold`, () =>
-          h.pdfEvents().slice(from).some((e) => e.kind === reachKind[a.point] && e.page === a.page))
+        const held = holdIds.get(`${a.point}:${a.page}`);
+        if (held === undefined) {
+          unreached.push(`${a.point}(${a.page}) was never held, so it cannot reach a hold`);
+          return undefined;
+        }
+        const ready = () => holdEvents(held).some((e) => e.kind === reachKind[a.point] && e.page === a.page);
+        return until(`${a.point}(${a.page}) reaching its hold`, ready)
           .then((reached) => {
-            if (reached) observe(`ready:${a.point}:${a.page}`, () => h.pdfEvents().slice(from).some((e) => e.kind === reachKind[a.point] && e.page === a.page), 'now');
+            if (reached) observe(holdStep(held, `ready:${a.point}:${a.page}`), () => ready() && holdLive(held), 'now');
           });
       }
-      case 'painted':
-        return until(`page ${a.page} painting`, () =>
-          h.pdfEvents().slice(startEvents).some((e) => e.kind === 'painted' && e.page === a.page && !e.hidden)).then(() => undefined);
-      case 'release': {
-        const key = `${a.point}:${a.page}`;
-        releases.get(key)?.();
-        releases.delete(key);
-        return undefined;
+      case 'painted': {
+        const unheld = () => h.pdfEvents().slice(startEvents).some((e) => e.kind === 'painted' && e.page === a.page && !e.hidden && e.hold === undefined);
+        return until(`page ${a.page} painting`, unheld).then((done) => {
+          if (done) observe(actionStep(id, `delivered:render:${a.page}:visible`), unheld, 'now');
+        });
       }
+      case 'release':
+        releaseHold(`${a.point}:${a.page}`);
+        return undefined;
       case 'race': {
         const hop = (n: number) => Array.from({ length: n }).reduce<Promise<void>>((p) => p.then(() => undefined), Promise.resolve());
         const key = `${a.point}:${a.page}`;
-        const release = () => {
-          releases.get(key)?.();
-          releases.delete(key);
-        };
+        const release = () => { releaseHold(key); };
         if (a.order === 'goto') {
           release();
           return hop(a.hops).then(() => {
+            startRequest();
             requested = a.page + 1;
             inEffect.page = a.page + 1;
             h.goToPage(document.getElementById('model') ?? host)(a.page + 1);
           });
         }
         if (a.order === 'hide-first') {
-          setHidden(a.level, true);
+          setHidden(id, a.level, true);
           release();
-          return hop(a.hops).then(() => { setHidden(a.level, false); });
+          return hop(a.hops).then(() => { setHidden(id, a.level, false); });
         }
         release();
         return hop(a.hops)
-          .then(() => { setHidden(a.level, true); return sleep(120); })
-          .then(() => { setHidden(a.level, false); });
+          .then(() => { setHidden(id, a.level, true); return sleep(120); })
+          .then(() => { setHidden(id, a.level, false); });
       }
       case 'consumerObserver': {
         const level = a.target === 'page' ? 'page' : 'container';
         const attach = (target: HTMLElement) => {
           const observer = new ResizeObserver(() => {
             consumer.calls += 1;
+            const call: CallbackId = `cb#${consumer.calls}`;
             const wrapper = levelEl('wrapper');
             const root = document.getElementById('model');
             if (consumer.calls > 6 || wrapper === null || root === null) return;
             if (!rendered(wrapper)) {
-              observe(`consumer:${a.target}:guarded`, () => !rendered(wrapper), 'now');
+              observe(callbackStep(call, `consumer:${a.target}:guarded`), () => !rendered(wrapper), 'now');
               return;
             }
             wrapper.style.display = 'none';
-            observe(`consumer:${a.target}:hide`, () => !rendered(wrapper), 'now');
+            observe(callbackStep(call, `consumer:${a.target}:hide`), () => !rendered(wrapper), 'now');
+            const from = pageInput()?.value;
+            const open = startRequest();
             requested = (requested % numPages) + 1;
             inEffect.page = requested;
             const asked = requested;
             h.goToPage(root)(asked);
-            observe(`consumer:${a.target}:navigate`, () => pageInput()?.value === `${clampPage(asked)}`, 'within');
+            observe(callbackStep(call, `consumer:${a.target}:navigate`), () => pageInput()?.value !== from && pageInput()?.value === `${clampPage(asked)}`, { within: open });
             queueMicrotask(() => {
               wrapper.style.display = '';
-              observe(`consumer:${a.target}:reveal`, () => rendered(wrapper), 'now');
+              observe(callbackStep(call, `consumer:${a.target}:reveal`), () => rendered(wrapper), 'now');
             });
           });
           observer.observe(target);
@@ -720,9 +775,8 @@ const runScenario = async (arg: {
           const target = levelEl(level);
           if (!found || target === null) return;
           attach(target);
-          const revealed: Step = `consumer:${a.target}:reveal`;
           const deadline = Date.now() + 5000;
-          while (!steps.includes(revealed) && Date.now() < deadline) await sleep(10);
+          while (!steps.some((step) => step.startsWith(`consumer:${a.target}:reveal@`)) && Date.now() < deadline) await sleep(10);
         });
       }
       case 'teardown':
@@ -735,10 +789,16 @@ const runScenario = async (arg: {
     }
   };
 
-  for (const a of scenario.actions) {
-    const pending = run(a);
+  for (const [i, a] of scenario.actions.entries()) {
+    const pending = run(a, `a${i + 1}`, `hold#${i + 1}`);
     if (pending !== undefined) await pending;
   }
+
+  // The declared steps are judged on what the actions alone caused: recording
+  // ends before the cleanup below releases, shows or tears anything down.
+  recording.open = false;
+  stopWatching();
+  const missing = unmet(scenario.declared ?? []);
 
   releaseAll();
   consumer.observer?.disconnect();
@@ -821,9 +881,7 @@ const runScenario = async (arg: {
     settled = last.length === 0 ? settled + 1 : 0;
   }
 
-  stopWatching();
-  life.over = true;
-  const out = [...last, ...unreached, ...unmet(scenario.declared ?? [])];
+  const out = [...last, ...unreached, ...missing];
   const events = h.pdfEvents().slice(startEvents);
   if (wants('hidden-work')) {
     const bad = events.filter((e) => e.hidden && (e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText'));
