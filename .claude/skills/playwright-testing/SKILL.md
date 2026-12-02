@@ -80,40 +80,43 @@ The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettl
 
 ## The layout model test
 
-`tests/layoutModel.spec.ts` is a randomized model test (fast-check inside Playwright). It generates sequences of page requests (including out-of-range and non-integer), zoom and container width changes, hide and reveal at the container, `.wrapper` and `.page-container` levels (also in one task or across tasks), consumer rules on the wrapper and canvas, holds and releases of the hooked `getPage` / `getTextContent` / `render`, React page props (also in a transition) and teardown. The whole sequence runs in the page; then everything is released and shown and these must hold:
+`tests/layoutModel.spec.ts` is a randomized model test (fast-check inside Playwright). It generates sequences of page requests (including out-of-range and non-integer), zoom and container width changes, hide and reveal at the container, `.wrapper`, `.page-container` and one axis of the page box (`pageWidth`: width 0, `pageHeight`: height 0), flickers within one task or across tasks, microtask `hop`s, consumer rules on the wrapper, canvas and host (`width60`, `contentSized`, `canvasMaxWidth0`, `inheritedProps`: `--page-aspect: auto` and `--page-width: 0px` on the host and container), holds and releases of the hooked `getPage` / `getTextContent` / `render`, React page props (also in a transition) and teardown. Actions that are not `wait`s, `hop`s or transitions run in one task. A `race` action releases a held call and changes the layout or the page a given number of microtask ticks later; one third of the sequences begin with a hold at the page the viewer is sent to so a `race` has something to land on. Each execution first runs a fixed scenario list (persistent hiding at each level, held calls released at varied points, one-axis collapses restored within a frame, each consumer rule, the 2x size cap), so coverage does not depend on what the seed draws. Then everything is released and shown and these must hold:
 
 | Check (`MODEL_SKIP` name) | Invariant |
 | --- | --- |
-| `displayed` | the clamped last request is displayed (its text is in the text layer) and the box is not zero |
-| `bitmap` | the canvas bitmap is the measured box times `devicePixelRatio` within 1px, or the largest one under pdf.js's size cap |
+| `displayed` | the clamped last request is displayed (its text is in the text layer) and the box is not zero in either dimension |
+| `bitmap` | the canvas bitmap is the largest one under pdf.js's area and side caps that fits box × `max(devicePixelRatio, 2.5 × 96/72)`, both dimensions within 1px |
 | `textlayer` | the text layer matches the box size and `--scale-factor` is the box width over the page width |
-| `hidden-work` | no `getPage`, `render` or `getTextContent` call was made while the box measured zero (the harness stamps every event with `hidden`) |
-| `reports` | reported pages have no consecutive duplicates and end with the displayed page |
+| `hidden-work` | no `getPage`, `render` or `getTextContent` call was made while the box measured zero in either dimension (the harness stamps every event with `hidden`) |
+| `reports` | each report, when it fires, equals the request in effect (committed props for a React transition) and the box is non-zero at that moment; no consecutive duplicates; the last report is the displayed page |
+| `host-props` | the viewer wrote no custom property but `--scale-factor` onto the caller's container, and none is left after teardown |
+| `errors` | no console error, uncaught error or ResizeObserver loop error during the sequence |
 | `teardown` | after teardown: no children, no viewer class, no pdf call, no report |
 
 Running it:
 
 ```bash
-npx playwright test tests/layoutModel.spec.ts --project=chromium         # fixed seed, 40 runs at 1x, 10 at 2x
-MODEL_SEEDS=20 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts --project=chromium -g 1x   # 2000 sequences
-MODEL_SEED=123 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts -g 1x                       # a different starting seed
+npx playwright test tests/layoutModel.spec.ts --project=chromium         # fixed scenarios, then 40 runs at 1x and 10 at 2x
+MODEL_SEEDS=20 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts --project=chromium -g "1x.*seed"   # 2000 sequences
+MODEL_SEED=123 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts -g "1x.*seed"                       # a different starting seed
 ```
 
-`MODEL_SEED` is the first seed (default 20260601), `MODEL_SEEDS` how many consecutive seeds, `MODEL_RUNS` the sequences per seed. Each seed is its own test, named with the seed. `MODEL_SKIP=bitmap,textlayer` drops check groups and `MODEL_OMIT=hide,flicker,css:canvasMaxWidth0` drops action kinds; use them to look past a known failure, and never commit with either set.
+`MODEL_SEED` is the first seed (default 20260601), `MODEL_SEEDS` how many consecutive seeds, `MODEL_RUNS` the sequences per seed. Each seed is its own test, named with the seed; the 2x test uses `MODEL_SEED + 7919`, so it is not a prefix of the 1x run. A test that runs fewer sequences than configured, or that fast-check interrupts on its time limit, fails. `MODEL_SKIP=bitmap,host-props` drops check groups, `MODEL_OMIT=hide:container,css:canvasMaxWidth0,race:goto` drops action kinds (`kind`, or `kind:level`, `kind:point`, `css:rule`, `race:order`) and `MODEL_EXAMPLES=off` drops the fixed scenarios; use them to look past a known failure. They are refused when `CI` is set, and never commit with one set.
 
 Reading a failure: fast-check shrinks to the smallest action list. The `[cause]` lists it, one numbered action per line, then the violated invariants, for example:
 
 ```text
 vanilla viewer, initial page undefined
-  1. wait 120ms
-  2. hide container (display:none)
-  3. goToPage(2)
-page 2 is requested but page 1 is displayed
+  1. hold getTextContent(2)
+  2. goToPage(2)
+  3. wait 250ms
+  4. hide pageWidth (width 0, height kept), release getTextContent(2), let 5 microtask ticks pass, show pageWidth, all within one frame
+page 2 is requested but no page is displayed
 ```
 
-Replay it by hand: `await` nothing between actions that are not separated by a `wait`, since actions in a row run in one task. The counterexample line above the cause also prints the seed and `path`; passing `{ seed, path }` to `fc.assert` replays that exact case. Shrinking is cut off after 100s, so a very long failure may print a longer list than the minimum.
+Replay it by hand: actions in a row run in one task unless they are a `wait` or a `hop`. The counterexample line above the cause also prints the seed and `path`; passing `{ seed, path }` to `fc.assert` replays that exact case. A failing fixed scenario is listed as is, not shrunk, and every failing one is listed. Shrinking is cut off after 100s, so a very long failure may print a longer list than the minimum.
 
-The negative control applies to the model too: removing `rearm()` from `reconcile()` makes it fail with the hide, request, reveal sequence above. When you fix a model failure, keep the fix only if removing it brings the same sequence back.
+The negative control applies to the model too. Removing the `delivering` guard in `reconcile()` makes `errors` fail with a persistent hide; removing `rearm()` makes a hide, request, reveal sequence strand; dropping the `resume()` layout check makes `reports` fail with a release followed by a hide. When you fix a model failure, keep the fix only if removing it brings the same sequence back.
 
 ## The DOM contract
 
