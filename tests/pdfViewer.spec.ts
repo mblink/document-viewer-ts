@@ -165,7 +165,7 @@ test.describe('pdf viewer', () => {
     }
 
     // Resizes fire outside the render chain, so several scaleTextLayer runs are
-    // in render at once and the newest must be the one that lands.
+    // in flight at once and the newest must be the one that lands.
     await page.setViewportSize({ width: 900, height: 700 });
     await page.setViewportSize({ width: 1100, height: 700 });
     await page.setViewportSize({ width: 1280, height: 720 });
