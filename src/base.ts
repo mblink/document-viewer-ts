@@ -130,13 +130,13 @@ class Superseded extends Error {}
 
 class Hidden extends Error {}
 
-type LayerSlot = { current: TextLayer | null };
-
+// A text layer is never cancelled: pdf.js nulls its reader on cancel and then
+// reads it again from the pending chunk, an uncaught TypeError. A superseded
+// layer finishes into its detached fragment, which resume() then discards.
 const scaleTextLayer = async (
   textContent: TextContent,
   pdfPage: PDFPageProxy,
   scale: number,
-  slot: LayerSlot,
 ): Promise<HTMLDivElement> => {
   const textLayerFragment = document.createElement('div');
   textLayerFragment.className = 'textLayer';
@@ -145,8 +145,6 @@ const scaleTextLayer = async (
     container: textLayerFragment,
     viewport: pdfPage.getViewport({ scale }),
   });
-  slot.current?.cancel();
-  slot.current = layer;
   await layer.render();
   return textLayerFragment;
 };
@@ -241,7 +239,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   let phase: Phase = { tag: 'loading' };
   // Every page object a flight fetched and nothing has released yet.
   const held = new Set<PDFPageProxy>();
-  const layerSlot: LayerSlot = { current: null };
   // pdf.js tracks live render tasks per canvas and throws if a second render
   // claims a canvas the first still holds, so a flight waits for this before
   // painting.
@@ -281,7 +278,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       flight.stage.task.cancel();
       blankWhenFree();
     }
-    layerSlot.current?.cancel();
     sweep();
   };
 
@@ -366,7 +362,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
             resume(pdfPage.getTextContent(), (textContent) => {
               const scale = flight.key.width / natural.width;
               (containerDiv as HTMLElement).style.setProperty('--scale-factor', `${scale}`);
-              return resume(scaleTextLayer(textContent, pdfPage, scale, layerSlot), (textLayer) => {
+              return resume(scaleTextLayer(textContent, pdfPage, scale), (textLayer) => {
                 textLayerDiv.replaceChildren(textLayer);
                 show(flight, { key: flight.key, pdfPage });
                 return undefined;
