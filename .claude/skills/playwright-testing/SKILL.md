@@ -95,7 +95,24 @@ The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettl
 
 ### Declared steps in fixed scenarios
 
-A fixed scenario passes by ending on the right page, which it also does when the thing it names never happened: a hold released before the call returned, a consumer observer that never fired, an observer attached to a box that did not exist yet. So every fixed scenario (`FixedScenario`, whose `declared` list is a required non-empty tuple) lists the steps it claims to exercise, in order, and the harness records each as it happens: `ready:<point>:<page>` (the held result exists, so a release delivers at once), `delivered:<point>:<page>:collapsed|visible` (the result reached the viewer, stamped with whether the box measured zero at that moment), `hide:` / `show:` / `css:` / `goTo:` / `zoom:` / `width:`, and `consumer:<target>:hide|navigate|reveal` from inside the consumer's callback. A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Randomized scenarios declare nothing; their steps vary by design.
+A fixed scenario passes by ending on the right page, which it also does when the thing it names never happened: a hold released before the call returned, a consumer observer that never fired, an observer attached to a box that did not exist yet, a zoom whose handler did nothing. So every fixed scenario (`FixedScenario`, whose `declared` list is a required non-empty tuple) lists the steps it claims to exercise, in order. **Steps are observed outcomes, never dispatches**: the only producers are the viewer's own pdf events and `observe(step, probe, patience)`, whose probe reads the effect off the page, so a step cannot be recorded for an action that merely ran. Each kind and what records it:
+
+| Step | Recorded when |
+| --- | --- |
+| `ready:<point>:<page>` | the viewer's pdf call for that page has reached its hold (a pdf event) |
+| `delivered:<point>:<page>:collapsed\|visible` | the result reached the viewer, stamped with whether the box measured zero at that moment (a pdf event) |
+| `hide:<level>` | the level's box measures zero (no client rects for `display:none`, width 0 or height 0 for a one-axis collapse) |
+| `held:<level>` | the level still measures collapsed immediately before its explicit show |
+| `show:<level>` | the level's box measures non-zero |
+| `css:<rule>` | the rule's computed effect reads back (wrapper width 60% of its parent, `max-width: 420px`, canvas `max-width: 0px`, `--dvts-page-width: 0px` on the container) |
+| `width:<px>` | the container's computed width is that many px |
+| `zoom:<n>` | the zoom control reads `n` and the viewer has applied it to the page box (`width: n%`) |
+| `goTo:<p>` | the viewer's page input reads `p` and differed before the call |
+| `consumer:<target>:hide` / `reveal` | the wrapper measures not rendered / rendered, read inside the consumer's callback or its microtask |
+| `consumer:<target>:navigate` | the viewer's page input reads the requested page |
+| `consumer:<target>:guarded` | the consumer's callback ran while the wrapper was not rendered and returned without acting |
+
+A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Never add a step recorded where the action is dispatched, and never let the end-of-run cleanup record one: it uses `applyHidden`, which records nothing. A scenario meant to hit the bitmap cap sets `mustCap` and fails when its uncapped bitmap does not exceed the cap. Randomized scenarios declare nothing and are not observed, so their layout is exactly the unobserved one.
 
 When you add a fixed scenario, declare the steps its name depends on, not just the actions it runs, and wait for the thing to exist (`reached`, `painted`, `consumerObserver` with `wait`) instead of sleeping. Check the declaration with a mutation that skips the step (release after the restore, a callback that returns at once): the scenario must fail with the message above.
 
