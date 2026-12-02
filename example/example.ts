@@ -1,5 +1,6 @@
 import { type ComponentProps, Fragment, createElement, startTransition, useLayoutEffect } from 'react';
 import { GlobalWorkerOptions, type PDFDocumentProxy, type PDFPageProxy, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { type Outcome, type ScenarioInput, runScenario } from './model.js';
 import { Viewer, goToPage, init, renderDocument, renderDocumentWith } from '../dist/es2020/index.js';
 import type { RenderTask } from 'pdfjs-dist/types/src/display/api';
 import { createRoot } from 'react-dom/client';
@@ -9,11 +10,12 @@ type ViewerProps = ComponentProps<typeof Viewer>;
 
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 export type HoldId = `hold#${number}`;
-type PdfEvent = {
+export type PdfEvent = {
   readonly kind: 'getPage' | 'pageReady' | 'gotPage' | 'getText' | 'textReady' | 'gotText' | 'render' | 'paintReady' | 'cancel' | 'painted' | 'cleanup';
   readonly page: number;
   readonly hidden: boolean;
   readonly hold: HoldId | undefined;
+  readonly run: number | undefined;
 };
 
 type MountedViewer = {
@@ -22,20 +24,27 @@ type MountedViewer = {
   unmount: () => void;
 };
 
+export type PdfHarness = {
+  afterRenderSettles: (page: number, run: () => void) => void;
+  beginRun: () => number;
+  goToPage: typeof goToPage;
+  hold: (point: HoldPoint, page: number, id?: HoldId) => () => void;
+  hooksReady: Promise<void>;
+  mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
+  renderDocument: typeof renderDocument;
+  pdfEvents: () => ReadonlyArray<PdfEvent>;
+  watchPdfEvents: (listener: (event: PdfEvent) => void) => () => void;
+  renderDocumentWith: typeof renderDocumentWith;
+  workerSrc: string;
+};
+
+type Harness = PdfHarness & {
+  runScenario: (arg: ScenarioInput) => Promise<Outcome>;
+};
+
 declare global {
   interface Window {
-    documentViewerHarness: {
-      afterRenderSettles: (page: number, run: () => void) => void;
-      goToPage: typeof goToPage;
-      hold: (point: HoldPoint, page: number, id?: HoldId) => () => void;
-      hooksReady: Promise<void>;
-      mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
-      renderDocument: typeof renderDocument;
-      pdfEvents: () => ReadonlyArray<PdfEvent>;
-      watchPdfEvents: (listener: (event: PdfEvent) => void) => () => void;
-      renderDocumentWith: typeof renderDocumentWith;
-      workerSrc: string;
-    };
+    documentViewerHarness: Harness;
   }
 }
 
@@ -82,8 +91,8 @@ const boxesHidden = (): boolean => {
 
 const listeners = new Set<(event: PdfEvent) => void>();
 
-const record = (kind: PdfEvent['kind'], page: number, hold: HoldId | undefined): void => {
-  const event: PdfEvent = { kind, page, hidden: boxesHidden(), hold };
+const record = (kind: PdfEvent['kind'], page: number, held: Held | undefined): void => {
+  const event: PdfEvent = { kind, page, hidden: boxesHidden(), hold: held?.id, run: held?.run };
   events.push(event);
   listeners.forEach((listener) => { listener(event); });
 };
@@ -92,16 +101,22 @@ const watchPdfEvents = (listener: (event: PdfEvent) => void): (() => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 };
-type Held = { readonly id: HoldId | undefined; readonly gate: Promise<void> };
+type Held = { readonly id: HoldId | undefined; readonly run: number; readonly gate: Promise<void> };
+const runs = { current: 0 };
+const beginRun = (): number => {
+  runs.current += 1;
+  return runs.current;
+};
 const holds = new Map<string, Held>();
 const holdKey = (point: HoldPoint, page: number) => `${point}:${page}`;
 
 // Every event of a call carries the id of the hold that was in place when the
-// call was made, so a test can tell whose hold an event belongs to.
+// call was made and the run that placed it, so a test can tell whose hold an
+// event belongs to even when a later run reuses the hold's id.
 const hold = (point: HoldPoint, page: number, id?: HoldId): (() => void) => {
   const key = holdKey(point, page);
   const release = { run: noop };
-  holds.set(key, { id, gate: new Promise<void>((resolve) => { release.run = resolve; }) });
+  holds.set(key, { id, run: runs.current, gate: new Promise<void>((resolve) => { release.run = resolve; }) });
   return () => {
     holds.delete(key);
     release.run();
@@ -128,11 +143,11 @@ const afterRenderSettles = (page: number, run: () => void): void => {
 const instrumentRender = (task: RenderTask, page: number, held: Held | undefined): void => {
   const gate = held?.gate;
   const real = task.promise;
-  real.then(() => { record('paintReady', page, held?.id); }, noop);
+  real.then(() => { record('paintReady', page, held); }, noop);
   const cancelled = { value: false };
   const cancelReal = task.cancel.bind(task);
   task.cancel = (extraDelay?: number) => {
-    record('cancel', page, held?.id);
+    record('cancel', page, held);
     cancelled.value = true;
     cancelReal(extraDelay);
   };
@@ -144,7 +159,7 @@ const instrumentRender = (task: RenderTask, page: number, held: Held | undefined
     });
   Object.defineProperty(task, 'promise', { value: promise });
   settledRenders.set(page, promise);
-  promise.then(() => { record('painted', page, held?.id); }, noop);
+  promise.then(() => { record('painted', page, held); }, noop);
 };
 
 const isDocumentProto = (proto: unknown): proto is PDFDocumentProxy =>
@@ -175,11 +190,11 @@ const installHooks = async (): Promise<void> => {
   const originalGetPage = docProto.getPage;
   docProto.getPage = async function (pageNumber: number) {
     const held = holds.get(holdKey('getPage', pageNumber));
-    record('getPage', pageNumber, held?.id);
+    record('getPage', pageNumber, held);
     const pdfPage = await originalGetPage.call(this, pageNumber);
-    record('pageReady', pageNumber, held?.id);
+    record('pageReady', pageNumber, held);
     await held?.gate;
-    record('gotPage', pageNumber, held?.id);
+    record('gotPage', pageNumber, held);
     return pdfPage;
   };
 
@@ -190,11 +205,11 @@ const installHooks = async (): Promise<void> => {
   const originalGetTextContent = pageProto.getTextContent;
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
     const held = holds.get(holdKey('getTextContent', this.pageNumber));
-    record('getText', this.pageNumber, held?.id);
+    record('getText', this.pageNumber, held);
     const content = await originalGetTextContent.call(this, params);
-    record('textReady', this.pageNumber, held?.id);
+    record('textReady', this.pageNumber, held);
     await held?.gate;
-    record('gotText', this.pageNumber, held?.id);
+    record('gotText', this.pageNumber, held);
     return content;
   };
 
@@ -202,7 +217,7 @@ const installHooks = async (): Promise<void> => {
   pageProto.render = function (params: Parameters<PDFPageProxy['render']>[0]) {
     const task = originalRender.call(this, params);
     const held = holds.get(holdKey('render', this.pageNumber));
-    record('render', this.pageNumber, held?.id);
+    record('render', this.pageNumber, held);
     instrumentRender(task, this.pageNumber, held);
     return task;
   };
@@ -215,8 +230,9 @@ const installHooks = async (): Promise<void> => {
 };
 
 // Every export is reached through the package root, as a consumer would.
-window.documentViewerHarness = {
+const pdfHarness: PdfHarness = {
   afterRenderSettles,
+  beginRun,
   goToPage,
   hold,
   hooksReady: installHooks(),
@@ -227,3 +243,5 @@ window.documentViewerHarness = {
   renderDocumentWith,
   workerSrc,
 };
+
+window.documentViewerHarness = { ...pdfHarness, runScenario: runScenario(pdfHarness) };
