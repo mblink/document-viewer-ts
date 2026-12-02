@@ -8,10 +8,12 @@ import { flushSync } from 'react-dom';
 type ViewerProps = ComponentProps<typeof Viewer>;
 
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
+export type HoldId = `hold#${number}`;
 type PdfEvent = {
   readonly kind: 'getPage' | 'pageReady' | 'gotPage' | 'getText' | 'textReady' | 'gotText' | 'render' | 'paintReady' | 'cancel' | 'painted' | 'cleanup';
   readonly page: number;
   readonly hidden: boolean;
+  readonly hold: HoldId | undefined;
 };
 
 type MountedViewer = {
@@ -25,7 +27,7 @@ declare global {
     documentViewerHarness: {
       afterRenderSettles: (page: number, run: () => void) => void;
       goToPage: typeof goToPage;
-      hold: (point: HoldPoint, page: number) => () => void;
+      hold: (point: HoldPoint, page: number, id?: HoldId) => () => void;
       hooksReady: Promise<void>;
       mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
       renderDocument: typeof renderDocument;
@@ -80,8 +82,8 @@ const boxesHidden = (): boolean => {
 
 const listeners = new Set<(event: PdfEvent) => void>();
 
-const record = (kind: PdfEvent['kind'], page: number): void => {
-  const event: PdfEvent = { kind, page, hidden: boxesHidden() };
+const record = (kind: PdfEvent['kind'], page: number, hold: HoldId | undefined): void => {
+  const event: PdfEvent = { kind, page, hidden: boxesHidden(), hold };
   events.push(event);
   listeners.forEach((listener) => { listener(event); });
 };
@@ -90,13 +92,16 @@ const watchPdfEvents = (listener: (event: PdfEvent) => void): (() => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 };
-const holds = new Map<string, Promise<void>>();
+type Held = { readonly id: HoldId | undefined; readonly gate: Promise<void> };
+const holds = new Map<string, Held>();
 const holdKey = (point: HoldPoint, page: number) => `${point}:${page}`;
 
-const hold = (point: HoldPoint, page: number): (() => void) => {
+// Every event of a call carries the id of the hold that was in place when the
+// call was made, so a test can tell whose hold an event belongs to.
+const hold = (point: HoldPoint, page: number, id?: HoldId): (() => void) => {
   const key = holdKey(point, page);
   const release = { run: noop };
-  holds.set(key, new Promise<void>((resolve) => { release.run = resolve; }));
+  holds.set(key, { id, gate: new Promise<void>((resolve) => { release.run = resolve; }) });
   return () => {
     holds.delete(key);
     release.run();
@@ -120,14 +125,14 @@ const afterRenderSettles = (page: number, run: () => void): void => {
 // A held render settles only once released, as one that is slow to finish
 // does; its paint finishes meanwhile and is recorded as paintReady. A cancel
 // while held is recorded and applies on release.
-const instrumentRender = (task: RenderTask, page: number): void => {
-  const gate = holds.get(holdKey('render', page));
+const instrumentRender = (task: RenderTask, page: number, held: Held | undefined): void => {
+  const gate = held?.gate;
   const real = task.promise;
-  real.then(() => { record('paintReady', page); }, noop);
+  real.then(() => { record('paintReady', page, held?.id); }, noop);
   const cancelled = { value: false };
   const cancelReal = task.cancel.bind(task);
   task.cancel = (extraDelay?: number) => {
-    record('cancel', page);
+    record('cancel', page, held?.id);
     cancelled.value = true;
     cancelReal(extraDelay);
   };
@@ -139,7 +144,7 @@ const instrumentRender = (task: RenderTask, page: number): void => {
     });
   Object.defineProperty(task, 'promise', { value: promise });
   settledRenders.set(page, promise);
-  promise.then(() => { record('painted', page); }, noop);
+  promise.then(() => { record('painted', page, held?.id); }, noop);
 };
 
 const isDocumentProto = (proto: unknown): proto is PDFDocumentProxy =>
@@ -169,12 +174,12 @@ const installHooks = async (): Promise<void> => {
 
   const originalGetPage = docProto.getPage;
   docProto.getPage = async function (pageNumber: number) {
-    record('getPage', pageNumber);
-    const gate = holds.get(holdKey('getPage', pageNumber));
+    const held = holds.get(holdKey('getPage', pageNumber));
+    record('getPage', pageNumber, held?.id);
     const pdfPage = await originalGetPage.call(this, pageNumber);
-    record('pageReady', pageNumber);
-    await gate;
-    record('gotPage', pageNumber);
+    record('pageReady', pageNumber, held?.id);
+    await held?.gate;
+    record('gotPage', pageNumber, held?.id);
     return pdfPage;
   };
 
@@ -184,26 +189,27 @@ const installHooks = async (): Promise<void> => {
   // once the hold lets it through.
   const originalGetTextContent = pageProto.getTextContent;
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
-    record('getText', this.pageNumber);
-    const gate = holds.get(holdKey('getTextContent', this.pageNumber));
+    const held = holds.get(holdKey('getTextContent', this.pageNumber));
+    record('getText', this.pageNumber, held?.id);
     const content = await originalGetTextContent.call(this, params);
-    record('textReady', this.pageNumber);
-    await gate;
-    record('gotText', this.pageNumber);
+    record('textReady', this.pageNumber, held?.id);
+    await held?.gate;
+    record('gotText', this.pageNumber, held?.id);
     return content;
   };
 
   const originalRender = pageProto.render;
   pageProto.render = function (params: Parameters<PDFPageProxy['render']>[0]) {
     const task = originalRender.call(this, params);
-    record('render', this.pageNumber);
-    instrumentRender(task, this.pageNumber);
+    const held = holds.get(holdKey('render', this.pageNumber));
+    record('render', this.pageNumber, held?.id);
+    instrumentRender(task, this.pageNumber, held);
     return task;
   };
 
   const originalCleanup = pageProto.cleanup;
   pageProto.cleanup = function (resetStats?: boolean) {
-    record('cleanup', this.pageNumber);
+    record('cleanup', this.pageNumber, undefined);
     return originalCleanup.call(this, resetStats);
   };
 };
