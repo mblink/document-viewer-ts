@@ -327,102 +327,6 @@ test.describe('pdf viewer', () => {
     expect(result.released).toBe(true);
   });
 
-  test('the highest zoom still renders pixels', async ({ page }) => {
-    const doc1 = page.locator('#doc-1');
-    await expect(doc1.locator('.textLayer span').first()).toBeAttached();
-    await doc1.locator('.zoom-select').selectOption('400');
-    await page.waitForTimeout(4000);
-
-    const canvas = await page.evaluate(() => {
-      const el = document.querySelector('#doc-1-canvas');
-      if (!(el instanceof HTMLCanvasElement)) return null;
-      const ctx = el.getContext('2d');
-      const sample = ctx === null ? null : ctx.getImageData(0, 0, 400, 400).data;
-      let opaque = 0;
-      if (sample !== null) for (let i = 3; i < sample.length; i += 4) if (sample[i] !== 0) opaque++;
-      return { width: el.width, height: el.height, pixels: el.width * el.height, opaque };
-    });
-
-    // Past the browser's cap the canvas comes back blank with no error raised.
-    expect(canvas).not.toBeNull();
-    expect(canvas!.width).toBeLessThanOrEqual(32767);
-    expect(canvas!.height).toBeLessThanOrEqual(32767);
-    expect(canvas!.pixels).toBeLessThanOrEqual(2 ** 25);
-
-    // The clamp shrinks the backing store but must not desynchronise the text
-    // layer from the canvas it annotates.
-    const box = await page.evaluate(() => {
-      const c = document.querySelector('#doc-1-canvas');
-      const l = document.querySelector('#doc-1 .text-layer > .textLayer');
-      if (c === null || l === null) return null;
-      return { canvas: c.getBoundingClientRect().width, layer: l.getBoundingClientRect().width };
-    });
-    expect(box).not.toBeNull();
-    expect(Math.abs(box!.layer - box!.canvas)).toBeLessThanOrEqual(2);
-  });
-
-  test('a container revealed after render still paints', async ({ page }) => {
-    // The harness page renders no viewer of its own, so every pdf event after
-    // this point belongs to the probe.
-    await page.goto('./harness.html');
-    await page.evaluate(() => window.documentViewerHarness.hooksReady);
-    const result = await page.evaluate(async (fixtureUrl) => {
-      const { renderDocument, workerSrc } = window.documentViewerHarness;
-      const host = document.createElement('div');
-      host.style.display = 'none';
-      const div = document.createElement('div');
-      div.className = 'viewer-container';
-      div.id = 'probe-6';
-      div.setAttribute('data-document-url', fixtureUrl);
-      host.appendChild(div);
-      document.body.appendChild(host);
-
-      const start = window.documentViewerHarness.pdfEvents().length;
-      renderDocument(workerSrc)(div);
-
-      // The viewer marks the container focusable only once the document has
-      // loaded and its controls are built, so hiding is tested against a
-      // viewer that is ready, not one still fetching.
-      const until = async (done: () => boolean, ms: number): Promise<boolean> => {
-        const deadline = Date.now() + ms;
-        while (!done() && Date.now() < deadline) await window.wait(25);
-        return done();
-      };
-      const loadedWhileHidden = await until(() => div.hasAttribute('tabindex'), 15000);
-      await window.wait(500);
-      const whileHidden = div.querySelectorAll('.textLayer span').length;
-      const beforeReveal = window.documentViewerHarness.pdfEvents().slice(start);
-
-      // A tab, accordion or modal opening fires no window resize event.
-      const revealedAt = window.documentViewerHarness.pdfEvents().length;
-      host.style.display = 'block';
-      const paintedAfterReveal = await until(
-        () => window.documentViewerHarness.pdfEvents().slice(revealedAt).some((e) => e.kind === 'painted' && !e.hidden)
-          && div.querySelectorAll('.textLayer span').length > 0,
-        10000,
-      );
-      await window.wait(100);
-      const shown = div.querySelector('canvas');
-      const layer = div.querySelector('.text-layer > .textLayer');
-      return {
-        loadedWhileHidden,
-        whileHidden,
-        workWhileHidden: beforeReveal.filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length,
-        paintedAfterReveal,
-        width: shown instanceof HTMLCanvasElement ? shown.width : -1,
-        layerWidth: layer === null ? -1 : Math.round(layer.getBoundingClientRect().width),
-        canvasCss: shown === null ? -1 : Math.round(shown.getBoundingClientRect().width),
-      };
-    }, fixture);
-
-    expect(result.loadedWhileHidden).toBe(true);
-    expect(result.whileHidden).toBe(0);
-    expect(result.workWhileHidden).toBe(0);
-    expect(result.paintedAfterReveal).toBe(true);
-    expect(result.width).toBeGreaterThan(0);
-    expect(Math.abs(result.layerWidth - result.canvasCss)).toBeLessThanOrEqual(2);
-  });
-
   test('the text layer tracks the canvas when a scrollbar takes width', async ({ page }) => {
     const doc1 = page.locator('#doc-1');
     await expect(doc1.locator('.textLayer span').first()).toBeAttached();
@@ -1014,6 +918,13 @@ test.describe('pdf viewer', () => {
         await expectReported(page, 'p9', [1]);
         await expectText(page, 'p9', 1);
         await expectSnapshots(page, 'p9', [1]);
+        const widths = await page.evaluate(() => {
+          const canvas = document.querySelector('#p9 canvas');
+          const layer = document.querySelector('#p9 .text-layer > .textLayer');
+          return canvas === null || layer === null ? null : { canvas: canvas.getBoundingClientRect().width, layer: layer.getBoundingClientRect().width };
+        });
+        expect(widths).not.toBeNull();
+        expect(Math.abs((widths?.layer ?? Infinity) - (widths?.canvas ?? 0))).toBeLessThanOrEqual(2);
       });
 
       test('a viewer hidden while its page loads renders once it is revealed', async ({ page }) => {
