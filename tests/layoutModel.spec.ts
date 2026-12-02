@@ -3,12 +3,13 @@ import * as fc from 'fast-check';
 import { Page, test } from '@playwright/test';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
-type Level = 'container' | 'wrapper' | 'page';
-type Rule = 'width60' | 'contentSized' | 'canvasMaxWidth0';
+type Level = 'container' | 'wrapper' | 'page' | 'pageWidth' | 'pageHeight';
+type Rule = 'width60' | 'contentSized' | 'canvasMaxWidth0' | 'inheritedProps';
 type Point = 'getPage' | 'getTextContent' | 'render';
 
 type Action =
   | { readonly kind: 'wait'; readonly ms: number }
+  | { readonly kind: 'hop'; readonly n: number }
   | { readonly kind: 'goTo'; readonly page: number }
   | { readonly kind: 'prop'; readonly page: number; readonly transition: boolean }
   | { readonly kind: 'zoom'; readonly percent: number }
@@ -19,6 +20,7 @@ type Action =
   | { readonly kind: 'css'; readonly rule: Rule; readonly on: boolean }
   | { readonly kind: 'hold'; readonly point: Point; readonly page: number }
   | { readonly kind: 'release'; readonly point: Point; readonly page: number }
+  | { readonly kind: 'race'; readonly level: Level; readonly point: Point; readonly page: number; readonly hops: number; readonly order: 'hide-first' | 'release-first' | 'goto' }
   | { readonly kind: 'teardown' };
 
 type Scenario = {
@@ -27,10 +29,10 @@ type Scenario = {
   readonly actions: ReadonlyArray<Action>;
 };
 
-type Check = 'bitmap' | 'textlayer' | 'displayed' | 'hidden-work' | 'reports' | 'teardown';
-const allChecks: ReadonlyArray<Check> = ['bitmap', 'textlayer', 'displayed', 'hidden-work', 'reports', 'teardown'];
+type Check = 'bitmap' | 'textlayer' | 'displayed' | 'hidden-work' | 'reports' | 'teardown' | 'host-props' | 'errors';
+const allChecks: ReadonlyArray<Check> = ['bitmap', 'textlayer', 'displayed', 'hidden-work', 'reports', 'teardown', 'host-props', 'errors'];
 
-type Outcome = { readonly violations: ReadonlyArray<string> };
+type Outcome = { readonly violations: ReadonlyArray<string>; readonly errors: ReadonlyArray<string> };
 
 const fixture = 'https://raw.githubusercontent.com/mozilla/pdf.js/ba2edeae/web/compressed.tracemonkey-pldi-09.pdf';
 
@@ -40,10 +42,16 @@ const runs = Number(process.env.MODEL_RUNS ?? 40);
 const skipped = (process.env.MODEL_SKIP ?? '').split(',').filter((c) => c !== '');
 const omitted = (process.env.MODEL_OMIT ?? '').split(',').filter((c) => c !== '');
 const checks = allChecks.filter((c) => !skipped.includes(c));
+const withExamples = process.env.MODEL_EXAMPLES !== 'off';
+if (process.env.CI !== undefined && process.env.CI !== '' && (skipped.length > 0 || omitted.length > 0 || !withExamples)) {
+  throw new Error('MODEL_SKIP, MODEL_OMIT and MODEL_EXAMPLES=off narrow the model test and are refused when CI is set');
+}
 
 const squash = (text: string) => text.replace(/\s+/g, '');
 
-const loadFixture = async (): Promise<{ readonly data: Buffer; readonly texts: ReadonlyArray<string>; readonly pageWidth: number }> => {
+type Fixture = { readonly data: Buffer; readonly texts: ReadonlyArray<string>; readonly pageWidth: number };
+
+const loadFixture = async (): Promise<Fixture> => {
   const data = Buffer.from(await (await fetch(fixture)).arrayBuffer());
   const doc = await getDocument({ data: new Uint8Array(data) }).promise;
   const pages = await Promise.all(Array.from({ length: doc.numPages }, async (_, i) => await doc.getPage(i + 1)));
@@ -54,6 +62,28 @@ const loadFixture = async (): Promise<{ readonly data: Buffer; readonly texts: R
   return { data, texts, pageWidth: pages[0]?.getViewport({ scale: 1 }).width ?? 0 };
 };
 
+const levels: ReadonlyArray<Level> = ['container', 'wrapper', 'page', 'pageWidth', 'pageHeight'];
+const points: ReadonlyArray<Point> = ['getPage', 'getTextContent', 'render'];
+
+const detail = (a: Action): string => {
+  switch (a.kind) {
+    case 'css': return `css:${a.rule}`;
+    case 'hide':
+    case 'show':
+    case 'flicker': return `${a.kind}:${a.level}`;
+    case 'hold':
+    case 'release': return `${a.kind}:${a.point}`;
+    case 'race': return `race:${a.order}`;
+    case 'wait':
+    case 'hop':
+    case 'goTo':
+    case 'prop':
+    case 'zoom':
+    case 'width':
+    case 'teardown': return a.kind;
+  }
+};
+
 const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
   const inRange = fc.integer({ min: 1, max: numPages });
   const pageArb = fc.oneof(
@@ -61,55 +91,122 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
     { weight: 2, arbitrary: fc.constantFrom(0, -3, numPages + 1, 99) },
     { weight: 1, arbitrary: fc.constantFrom(2.5, Number.NaN) },
   );
-  const level = fc.constantFrom<Level>('container', 'wrapper', 'page');
-  const point = fc.constantFrom<Point>('getPage', 'getTextContent', 'render');
+  const level = fc.constantFrom<Level>(...levels);
+  const point = fc.constantFrom<Point>(...points);
+  const across = fc.constantFrom<'sync' | 'task'>('sync', 'task');
+  const rule = fc.constantFrom<Rule>('width60', 'contentSized', 'canvasMaxWidth0', 'inheritedProps');
   const action: fc.Arbitrary<Action> = fc.oneof(
-    { weight: 6, arbitrary: fc.constantFrom(0, 20, 120, 400).map((ms): Action => ({ kind: 'wait', ms })) },
+    { weight: 5, arbitrary: fc.constantFrom(0, 20, 120, 400).map((ms): Action => ({ kind: 'wait', ms })) },
+    { weight: 4, arbitrary: fc.constantFrom(1, 2, 3, 5, 8, 13, 21).map((n): Action => ({ kind: 'hop', n })) },
     { weight: 5, arbitrary: pageArb.map((page): Action => ({ kind: 'goTo', page })) },
     { weight: 3, arbitrary: fc.tuple(pageArb, fc.boolean()).map(([page, transition]): Action => ({ kind: 'prop', page, transition })) },
     { weight: 3, arbitrary: fc.constantFrom(50, 80, 100, 125, 300, 400).map((percent): Action => ({ kind: 'zoom', percent })) },
     { weight: 2, arbitrary: fc.constantFrom<number | null>(null, 500, 900).map((px): Action => ({ kind: 'width', px })) },
     { weight: 4, arbitrary: level.map((l): Action => ({ kind: 'hide', level: l })) },
     { weight: 4, arbitrary: level.map((l): Action => ({ kind: 'show', level: l })) },
-    {
-      weight: 4,
-      arbitrary: fc.tuple(level, fc.constantFrom<'sync' | 'task'>('sync', 'task'))
-        .map(([l, across]): Action => ({ kind: 'flicker', level: l, across })),
-    },
-    {
-      weight: 3,
-      arbitrary: fc.tuple(fc.constantFrom<Rule>('width60', 'contentSized', 'canvasMaxWidth0'), fc.boolean())
-        .map(([rule, on]): Action => ({ kind: 'css', rule, on })),
-    },
-    { weight: 4, arbitrary: fc.tuple(point, inRange).map(([p, page]): Action => ({ kind: 'hold', point: p, page })) },
-    { weight: 5, arbitrary: fc.tuple(point, inRange).map(([p, page]): Action => ({ kind: 'release', point: p, page })) },
+    { weight: 5, arbitrary: fc.tuple(level, across).map(([l, a]): Action => ({ kind: 'flicker', level: l, across: a })) },
+    { weight: 5, arbitrary: fc.tuple(rule, fc.boolean()).map(([r, on]): Action => ({ kind: 'css', rule: r, on })) },
+    { weight: 7, arbitrary: fc.tuple(point, inRange).map(([p, page]): Action => ({ kind: 'hold', point: p, page })) },
+    { weight: 8, arbitrary: fc.tuple(point, inRange).map(([p, page]): Action => ({ kind: 'release', point: p, page })) },
     { weight: 1, arbitrary: fc.constant<Action>({ kind: 'teardown' }) },
   );
+  const allowed = (a: Action) => !omitted.includes(a.kind) && !omitted.includes(detail(a));
+  const plain = fc.array(action.filter(allowed), { maxLength: 16 });
+  const hops = fc.constantFrom(0, 1, 2, 3, 5, 8, 13);
+  const raceAt = (p: Point, page: number): fc.Arbitrary<Action> =>
+    fc.tuple(level, hops, fc.constantFrom<'hide-first' | 'release-first' | 'goto'>('hide-first', 'release-first', 'goto'))
+      .map(([l, n, order]): Action => ({ kind: 'race', level: l, point: p, page, hops: n, order }));
+  // A pdf call held at the page the viewer is sent to, some unrelated actions
+  // while the flight waits there, then a release racing a layout change.
+  const held = fc.tuple(point, inRange).chain(([p, page]) =>
+    fc.tuple(fc.array(action.filter(allowed), { maxLength: 3 }), raceAt(p, page), fc.array(action.filter(allowed), { maxLength: 3 }))
+      .map(([between, r, after]): ReadonlyArray<Action> => {
+        const lead: ReadonlyArray<Action> = [{ kind: 'hold', point: p, page }, { kind: 'goTo', page }, { kind: 'wait', ms: 250 }];
+        return [...lead, ...between, r, ...after].filter(allowed);
+      }));
   return fc.record({
     mode: fc.constantFrom<'vanilla' | 'react'>('vanilla', 'react'),
     initial: fc.option(pageArb, { nil: undefined, freq: 3 }),
-    actions: fc.array(
-      action.filter((a) => !omitted.includes(a.kind) && !(a.kind === 'css' && omitted.includes(`css:${a.rule}`))),
-      { maxLength: 14 },
-    ),
+    actions: fc.oneof({ weight: 1, arbitrary: plain }, { weight: 1, arbitrary: held }),
   });
 };
+
+// Run first on every execution, so every CI run covers held pdf calls
+// released at varied points, one-axis collapses restored within a frame,
+// persistent hiding and each consumer rule, whatever the generator draws.
+const exampleScenarios: ReadonlyArray<Scenario> = !withExamples ? [] : (() => {
+  const vanilla = (actions: ReadonlyArray<Action>): Scenario => ({ mode: 'vanilla', initial: undefined, actions });
+  const react = (actions: ReadonlyArray<Action>): Scenario => ({ mode: 'react', initial: 1, actions });
+  const wait = (ms: number): Action => ({ kind: 'wait', ms });
+  const hop = (n: number): Action => ({ kind: 'hop', n });
+  const hold = (point: Point, page: number): Action => ({ kind: 'hold', point, page });
+  const release = (point: Point, page: number): Action => ({ kind: 'release', point, page });
+  const hide = (level: Level): Action => ({ kind: 'hide', level });
+  const show = (level: Level): Action => ({ kind: 'show', level });
+  const css = (rule: Rule, on = true): Action => ({ kind: 'css', rule, on });
+  const goTo = (page: number): Action => ({ kind: 'goTo', page });
+  const held = (point: Point, page: number, between: ReadonlyArray<Action>): ReadonlyArray<Action> =>
+    [hold(point, page), goTo(page), wait(250), ...between, release(point, page), wait(250)];
+  const settle = wait(250);
+  return [
+    vanilla([wait(250), hide('container'), wait(200), show('container'), settle]),
+    vanilla([wait(250), hide('page'), wait(200), show('page'), settle]),
+    react([hide('wrapper'), wait(200), show('wrapper'), settle]),
+    ...points.map((point) => vanilla(held(point, 2, [goTo(3), release(point, 3)]))),
+    react(held('getTextContent', 3, [hide('page'), wait(120), show('page')])),
+    ...(['pageHeight', 'pageWidth'] as const).flatMap((axis) =>
+      (['getPage', 'getTextContent', 'render'] as const).map((point) =>
+        vanilla([hold(point, 2), goTo(2), wait(250), hide(axis), release(point, 2), hop(21), show(axis), settle]))),
+    ...[1, 3, 8].map((n) =>
+      vanilla([hold('getTextContent', 1), wait(250), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page'), settle])),
+    ...[1, 3].map((n) =>
+      react([hold('getTextContent', 1), wait(250), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight'), settle])),
+    vanilla([css('width60'), wait(250), goTo(2), settle]),
+    vanilla([css('contentSized'), wait(250), { kind: 'zoom', percent: 300 }, settle]),
+    vanilla([css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
+    react([css('inheritedProps'), wait(250), goTo(2), settle]),
+    vanilla([css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), { kind: 'zoom', percent: 50 }, settle]),
+    react([hold('render', 2), css('width60'), goTo(2), wait(200), hide('container'), release('render', 2), show('container'), settle]),
+  ];
+})();
+
+// Boxes whose bitmap passes pdf.js's size cap at 2x, so the clamp itself is
+// checked on every run.
+const cappedScenarios: ReadonlyArray<Scenario> = !withExamples ? [] : [
+  { mode: 'vanilla', initial: undefined, actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400 }, { kind: 'wait', ms: 250 }] },
+  { mode: 'react', initial: 2, actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 300 }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200 }, { kind: 'wait', ms: 250 }] },
+];
 
 const describeAction = (a: Action): string => {
   switch (a.kind) {
     case 'wait': return `wait ${a.ms}ms`;
+    case 'hop': return `let ${a.n} microtask ticks pass`;
     case 'goTo': return `goToPage(${a.page})`;
     case 'prop': return `page prop = ${a.page}${a.transition ? ' (in a transition)' : ''}`;
     case 'zoom': return `zoom ${a.percent}%`;
     case 'width': return `container width ${a.px === null ? 'default' : `${a.px}px`}`;
-    case 'hide': return `hide ${a.level} (display:none)`;
+    case 'hide': return `hide ${a.level} (${hideHow[a.level]})`;
     case 'show': return `show ${a.level}`;
     case 'flicker': return `hide and show ${a.level}, ${a.across === 'sync' ? 'in one task' : 'across tasks'}`;
     case 'css': return `${a.on ? 'add' : 'remove'} consumer rule ${a.rule}`;
     case 'hold': return `hold ${a.point}(${a.page})`;
     case 'release': return `release ${a.point}(${a.page})`;
+    case 'race':
+      if (a.order === 'goto') return `release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, goToPage(${a.page + 1})`;
+      return a.order === 'hide-first'
+        ? `hide ${a.level} (${hideHow[a.level]}), release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, show ${a.level}, all within one frame`
+        : `release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, hide ${a.level} (${hideHow[a.level]}), wait 120ms, show ${a.level}`;
     case 'teardown': return 'teardown';
   }
+};
+
+const hideHow: Record<Level, string> = {
+  container: 'display:none',
+  wrapper: 'display:none',
+  page: 'display:none',
+  pageWidth: 'width 0, height kept',
+  pageHeight: 'height 0, width kept',
 };
 
 const describeScenario = (s: Scenario): string =>
@@ -123,6 +220,7 @@ const runScenario = async (arg: {
   readonly texts: ReadonlyArray<string>;
   readonly pageWidth: number;
   readonly checks: ReadonlyArray<Check>;
+  readonly oversample: number;
 }): Promise<Outcome> => {
   const h = window.documentViewerHarness;
   const { scenario, texts } = arg;
@@ -130,26 +228,64 @@ const runScenario = async (arg: {
   const flat = (text: string) => text.replace(/\s+/g, '');
   const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
   const frame = () => new Promise<void>((resolve) => { requestAnimationFrame(() => { resolve(); }); });
+  const numPages = texts.length;
+  const clampPage = (p: number) => Math.max(1, Math.min(p, numPages));
+
+  const errors: string[] = [];
+  const onError = (e: ErrorEvent) => { errors.push(e.message); };
+  window.addEventListener('error', onError);
 
   document.getElementById('model-host')?.remove();
   document.querySelectorAll('style[data-model-rule]').forEach((s) => { s.remove(); });
+  const collapse = document.createElement('style');
+  collapse.dataset.modelRule = 'collapse';
+  collapse.textContent = [
+    '.document-viewer-ts .page-container[data-collapse-h] { height: 0 !important; }',
+    '.document-viewer-ts .page-container[data-collapse-w] { width: 0 !important; height: 40px !important; }',
+  ].join('\n');
+  document.head.append(collapse);
   const host = document.createElement('div');
   host.id = 'model-host';
   document.body.append(host);
 
   const startEvents = h.pdfEvents().length;
   const reported: number[] = [];
+  const transient: string[] = [];
+  const life = { torn: false };
+  const levelEl = (level: Level): HTMLElement | null => {
+    const root = document.getElementById('model');
+    if (root === null) return null;
+    switch (level) {
+      case 'container': return root;
+      case 'wrapper': return root.querySelector<HTMLElement>('.wrapper');
+      case 'page':
+      case 'pageWidth':
+      case 'pageHeight': return root.querySelector<HTMLElement>('.page-container');
+    }
+  };
+  // The request in effect: what the viewer has been asked for by the last
+  // call or committed prop, which is what any report made now must match.
+  const inEffect = { page: Number.isInteger(scenario.initial) ? scenario.initial ?? 1 : 1 };
+  const onReport = (n: number) => {
+    reported.push(n);
+    if (life.torn || !wants('reports')) return;
+    const want = clampPage(inEffect.page);
+    if (n !== want) transient.push(`page ${n} was reported while page ${want} was requested`);
+    const box = levelEl('page');
+    const w = box?.offsetWidth ?? 0;
+    const bh = box?.offsetHeight ?? 0;
+    if (w === 0 || bh === 0) transient.push(`page ${n} was reported while the page box measured ${w}x${bh}`);
+  };
   const reactProps = (page: number | undefined) => ({
     documentId: 'model',
     documentUrl: arg.fixtureUrl,
     workerSrc: h.workerSrc,
     page,
-    onPageChange: (n: number) => { reported.push(n); },
+    onPageChange: onReport,
   });
 
-  let requested = Number.isInteger(scenario.initial) ? scenario.initial ?? 1 : 1;
+  let requested = inEffect.page;
   let propPage = scenario.initial;
-  const life = { torn: false };
   let tornEvents = -1;
   let tornReports = -1;
   let teardown: () => void = () => undefined;
@@ -164,37 +300,48 @@ const runScenario = async (arg: {
     host.append(div);
     teardown = h.renderDocumentWith(h.workerSrc, {
       page: scenario.initial,
-      onPageChange: (n) => { reported.push(n); },
+      onPageChange: onReport,
     })(div);
   } else {
     const mounted = h.mountViewer(host, reactProps(scenario.initial));
     update = (page) => { mounted.update(reactProps(page)); };
     transition = (page) => Promise.race([
-      new Promise<void>((resolve) => { mounted.updateInTransition(reactProps(page), resolve); }),
+      new Promise<void>((resolve) => {
+        mounted.updateInTransition(reactProps(page), () => {
+          if (Number.isInteger(page)) inEffect.page = page ?? inEffect.page;
+          resolve();
+        });
+      }),
       sleep(500),
     ]);
     teardown = mounted.unmount;
   }
 
-  const container = () => document.getElementById('model');
-  const levelEl = (level: Level): HTMLElement | null => {
-    const root = container();
-    if (root === null) return null;
-    switch (level) {
-      case 'container': return root;
-      case 'wrapper': return root.querySelector<HTMLElement>('.wrapper');
-      case 'page': return root.querySelector<HTMLElement>('.page-container');
-    }
-  };
   const setHidden = (level: Level, hidden: boolean) => {
     const el = levelEl(level);
-    if (el !== null) el.style.display = hidden ? 'none' : '';
+    if (el === null) return;
+    switch (level) {
+      case 'container':
+      case 'wrapper':
+      case 'page':
+        el.style.display = hidden ? 'none' : '';
+        return;
+      case 'pageWidth':
+        if (hidden) el.dataset.collapseW = '';
+        else delete el.dataset.collapseW;
+        return;
+      case 'pageHeight':
+        if (hidden) el.dataset.collapseH = '';
+        else delete el.dataset.collapseH;
+        return;
+    }
   };
 
   const ruleCss: Record<Rule, string> = {
     width60: '.document-viewer-ts .wrapper { width: 60%; }',
     contentSized: '.document-viewer-ts .wrapper { width: auto; max-width: 420px; margin-inline: auto; }',
     canvasMaxWidth0: '.document-viewer-ts canvas { max-width: 0; }',
+    inheritedProps: '#model-host, #model { --page-aspect: auto; --page-width: 0px; }',
   };
   const setRule = (rule: Rule, on: boolean) => {
     const existing = document.querySelector(`style[data-model-rule="${rule}"]`);
@@ -215,84 +362,123 @@ const runScenario = async (arg: {
     releases.clear();
   };
 
-  const run = async (a: Action): Promise<void> => {
+  // Only a wait, a hop or a transition yields; every other action runs in the
+  // same task as the one before it.
+  const run = (a: Action): Promise<void> | undefined => {
     switch (a.kind) {
       case 'wait':
-        await sleep(a.ms);
-        return;
+        return sleep(a.ms);
+      case 'hop':
+        return Array.from({ length: a.n }).reduce<Promise<void>>((p) => p.then(() => undefined), Promise.resolve());
       case 'goTo':
-        if (Number.isInteger(a.page)) requested = a.page;
-        h.goToPage(container() ?? host)(a.page);
-        return;
+        if (Number.isInteger(a.page)) {
+          requested = a.page;
+          inEffect.page = a.page;
+        }
+        h.goToPage(document.getElementById('model') ?? host)(a.page);
+        return undefined;
       case 'prop':
-        if (scenario.mode !== 'react' || life.torn) return;
+        if (scenario.mode !== 'react' || life.torn) return undefined;
         if (!Object.is(a.page, propPage)) {
           propPage = a.page;
           if (Number.isInteger(a.page)) requested = a.page;
         }
-        if (a.transition) await transition(a.page);
-        else update(a.page);
-        return;
+        if (a.transition) return transition(a.page);
+        if (Number.isInteger(a.page)) inEffect.page = a.page;
+        update(a.page);
+        return undefined;
       case 'zoom': {
-        const select = container()?.querySelector<HTMLSelectElement>('select.zoom-select');
+        const select = document.getElementById('model')?.querySelector<HTMLSelectElement>('select.zoom-select');
         if (select) {
           select.value = `${a.percent}`;
           select.dispatchEvent(new Event('change'));
         }
-        return;
+        return undefined;
       }
       case 'width': {
-        const el = container();
+        const el = document.getElementById('model');
         if (el !== null) el.style.width = a.px === null ? '' : `${a.px}px`;
-        return;
+        return undefined;
       }
       case 'hide':
         setHidden(a.level, true);
-        return;
+        return undefined;
       case 'show':
         setHidden(a.level, false);
-        return;
+        return undefined;
       case 'flicker':
         setHidden(a.level, true);
-        if (a.across === 'task') await sleep(0);
-        setHidden(a.level, false);
-        return;
+        if (a.across === 'sync') {
+          setHidden(a.level, false);
+          return undefined;
+        }
+        return sleep(0).then(() => { setHidden(a.level, false); });
       case 'css':
         setRule(a.rule, a.on);
-        return;
+        return undefined;
       case 'hold': {
         const key = `${a.point}:${a.page}`;
         if (!releases.has(key)) releases.set(key, h.hold(a.point, a.page));
-        return;
+        return undefined;
       }
       case 'release': {
         const key = `${a.point}:${a.page}`;
         releases.get(key)?.();
         releases.delete(key);
-        return;
+        return undefined;
+      }
+      case 'race': {
+        const hop = (n: number) => Array.from({ length: n }).reduce<Promise<void>>((p) => p.then(() => undefined), Promise.resolve());
+        const key = `${a.point}:${a.page}`;
+        const release = () => {
+          releases.get(key)?.();
+          releases.delete(key);
+        };
+        if (a.order === 'goto') {
+          release();
+          return hop(a.hops).then(() => {
+            requested = a.page + 1;
+            inEffect.page = a.page + 1;
+            h.goToPage(document.getElementById('model') ?? host)(a.page + 1);
+          });
+        }
+        if (a.order === 'hide-first') {
+          setHidden(a.level, true);
+          release();
+          return hop(a.hops).then(() => { setHidden(a.level, false); });
+        }
+        release();
+        return hop(a.hops)
+          .then(() => { setHidden(a.level, true); return sleep(120); })
+          .then(() => { setHidden(a.level, false); });
       }
       case 'teardown':
-        if (life.torn) return;
+        if (life.torn) return undefined;
         life.torn = true;
         tornEvents = h.pdfEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
         tornReports = reported.length;
         teardown();
-        return;
+        return undefined;
     }
   };
 
-  for (const a of scenario.actions) await run(a);
+  for (const a of scenario.actions) {
+    const pending = run(a);
+    if (pending !== undefined) await pending;
+  }
 
   releaseAll();
-  (['container', 'wrapper', 'page'] as const).forEach((l) => { setHidden(l, false); });
+  (['container', 'wrapper', 'page', 'pageWidth', 'pageHeight'] as const).forEach((l) => { setHidden(l, false); });
 
-  const numPages = texts.length;
-  const expected = Math.max(1, Math.min(requested, numPages));
+  const expected = clampPage(requested);
   const dpr = window.devicePixelRatio;
+
+  const hostProps = (root: HTMLElement): ReadonlyArray<string> =>
+    Array.from(root.style).filter((name) => name.startsWith('--') && name !== '--scale-factor');
 
   const stateChecks = (): string[] => {
     const out: string[] = [];
-    const root = container();
+    const root = document.getElementById('model');
     if (life.torn) {
       if (!wants('teardown')) return out;
       if (root !== null && root.children.length > 0) out.push('the container still has children after teardown');
@@ -300,6 +486,7 @@ const runScenario = async (arg: {
       const work = h.pdfEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
       if (work !== tornEvents) out.push(`${work - tornEvents} pdf calls happened after teardown`);
       if (reported.length !== tornReports) out.push('a page was reported after teardown');
+      if (root !== null && hostProps(root).length > 0) out.push(`the container keeps ${hostProps(root).join(', ')} after teardown`);
       return out;
     }
     if (root === null) return ['the container is gone'];
@@ -321,13 +508,21 @@ const runScenario = async (arg: {
     if (wants('reports')) {
       if (reported[reported.length - 1] !== expected) out.push(`reports end with ${reported[reported.length - 1]}, not ${expected}`);
     }
+    if (wants('host-props')) {
+      const props = hostProps(root);
+      if (props.length > 0) out.push(`the viewer wrote ${props.join(', ')} onto the caller's container`);
+    }
     if (wants('bitmap')) {
-      const w = bw * dpr;
-      const h2 = bh * dpr;
-      const clamped = w * h2 > 2 ** 25;
-      const close = Math.abs(canvas.width - w) <= 1 && Math.abs(canvas.height - h2) <= 1;
-      const fits = canvas.width * canvas.height <= 2 ** 25 && Math.abs(canvas.width / canvas.height - w / h2) < 0.01;
-      if (!(clamped ? fits : close)) out.push(`the bitmap is ${canvas.width}x${canvas.height} for a ${bw}x${bh} box at ${dpr}x`);
+      const factor = Math.max(dpr, arg.oversample);
+      const w = bw * factor;
+      const h2 = bh * factor;
+      const fit = Math.min(1, Math.sqrt(2 ** 25 / (w * h2)), 32767 / w, 32767 / h2);
+      const round = fit === 1 ? Math.round : Math.floor;
+      const ew = Math.max(1, round(w * fit));
+      const eh = Math.max(1, round(h2 * fit));
+      if (Math.abs(canvas.width - ew) > 1 || Math.abs(canvas.height - eh) > 1) {
+        out.push(`the bitmap is ${canvas.width}x${canvas.height}, not ${ew}x${eh}, for a ${bw}x${bh} box at ${dpr}x`);
+      }
     }
     if (wants('textlayer')) {
       const rect = layer?.getBoundingClientRect();
@@ -359,6 +554,7 @@ const runScenario = async (arg: {
   }
   if (wants('reports')) {
     reported.forEach((p, i) => { if (i > 0 && reported[i - 1] === p) out.push(`page ${p} was reported twice in a row`); });
+    out.push(...transient);
   }
   if (life.torn && wants('teardown')) {
     await sleep(300);
@@ -367,42 +563,13 @@ const runScenario = async (arg: {
   document.querySelectorAll('style[data-model-rule]').forEach((s) => { s.remove(); });
   if (!life.torn) teardown();
   host.remove();
-  return { violations: out };
+  await sleep(50);
+  await frame();
+  window.removeEventListener('error', onError);
+  return { violations: out, errors };
 };
 
 const perDpr = [1, 2] as const;
-
-for (const scale of perDpr) {
-  test.describe(`layout model at ${scale}x`, () => {
-    test.use({ deviceScaleFactor: scale });
-
-    for (let i = 0; i < (scale === 1 ? seeds : 1); i++) {
-      test(`any action sequence ends displaying the requested page (seed ${seed + i})`, async ({ page }) => {
-        const count = scale === 1 ? runs : Math.max(5, Math.ceil(runs / 4));
-        test.setTimeout(Math.max(120000, count * 12000));
-        const fixed = await loadFixture();
-        await page.route(fixture, (route) => route.fulfill({ body: fixed.data, contentType: 'application/pdf' }));
-        await page.goto('./harness.html');
-        await page.evaluate(() => window.documentViewerHarness.hooksReady);
-        const errors = collectErrors(page);
-
-        const property = fc.asyncProperty(scenarioArb(fixed.texts.length), async (scenario) => {
-          errors.length = 0;
-          const outcome = await page.evaluate(runScenario, {
-            fixtureUrl: fixture,
-            scenario,
-            texts: fixed.texts,
-            pageWidth: fixed.pageWidth,
-            checks,
-          });
-          const faults = [...outcome.violations, ...errors.filter((e) => /Cannot use the same canvas/i.test(e))];
-          if (faults.length > 0) throw new Error(`${describeScenario(scenario)}\n${faults.join('\n')}`);
-        });
-        await fc.assert(property, { seed: seed + i, numRuns: count, endOnFailure: false, interruptAfterTimeLimit: 100000, markInterruptAsFailure: false });
-      });
-    }
-  });
-}
 
 const collectErrors = (page: Page): string[] => {
   const errors: string[] = [];
@@ -412,3 +579,71 @@ const collectErrors = (page: Page): string[] => {
   });
   return errors;
 };
+
+const memo: { current: Promise<Fixture> | null } = { current: null };
+const fixtureOnce = (): Promise<Fixture> => (memo.current ??= loadFixture());
+
+const openHarness = async (page: Page, fixed: Fixture): Promise<void> => {
+  await page.route(fixture, (route) => route.fulfill({ body: fixed.data, contentType: 'application/pdf' }));
+  await page.goto('./harness.html');
+  await page.evaluate(() => window.documentViewerHarness.hooksReady);
+};
+
+const faultsOf = async (page: Page, fixed: Fixture, errors: string[], scenario: Scenario): Promise<ReadonlyArray<string>> => {
+  errors.length = 0;
+  const outcome = await page.evaluate(runScenario, {
+    fixtureUrl: fixture,
+    scenario,
+    texts: fixed.texts,
+    pageWidth: fixed.pageWidth,
+    checks,
+    oversample: 1,
+  });
+  return checks.includes('errors') ? [...outcome.violations, ...new Set([...outcome.errors, ...errors])] : outcome.violations;
+};
+
+for (const scale of perDpr) {
+  test.describe(`layout model at ${scale}x`, () => {
+    test.use({ deviceScaleFactor: scale });
+
+    const fixedScenarios = scale === 1 ? exampleScenarios : cappedScenarios;
+    test('the fixed scenarios end displaying the requested page', async ({ page }) => {
+      test.setTimeout(Math.max(60000, fixedScenarios.length * 12000));
+      const fixed = await fixtureOnce();
+      await openHarness(page, fixed);
+      const errors = collectErrors(page);
+      const failures: string[] = [];
+      for (const scenario of fixedScenarios) {
+        const faults = await faultsOf(page, fixed, errors, scenario);
+        if (faults.length > 0) failures.push(`${describeScenario(scenario)}\n${faults.join('\n')}`);
+      }
+      if (failures.length > 0) throw new Error(`${failures.length} of ${fixedScenarios.length} fixed scenarios failed\n\n${failures.join('\n\n')}`);
+    });
+
+    for (let i = 0; i < (scale === 1 ? seeds : 1); i++) {
+      const caseSeed = scale === 1 ? seed + i : seed + 7919;
+      test(`any action sequence ends displaying the requested page (seed ${caseSeed})`, async ({ page }) => {
+        const count = scale === 1 ? runs : Math.max(5, Math.ceil(runs / 4));
+        test.setTimeout(Math.max(120000, count * 12000));
+        const fixed = await fixtureOnce();
+        await openHarness(page, fixed);
+        const errors = collectErrors(page);
+        const ran = { count: 0 };
+
+        const property = fc.asyncProperty(scenarioArb(fixed.texts.length), async (scenario) => {
+          ran.count += 1;
+          const faults = await faultsOf(page, fixed, errors, scenario);
+          if (faults.length > 0) throw new Error(`${describeScenario(scenario)}\n${faults.join('\n')}`);
+        });
+        await fc.assert(property, {
+          seed: caseSeed,
+          numRuns: count,
+          endOnFailure: false,
+          interruptAfterTimeLimit: 100000,
+          markInterruptAsFailure: true,
+        });
+        if (ran.count < count) throw new Error(`only ${ran.count} of ${count} sequences ran`);
+      });
+    }
+  });
+}
