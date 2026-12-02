@@ -12,7 +12,7 @@ type Action =
   | { readonly kind: 'hop'; readonly n: number }
   | { readonly kind: 'goTo'; readonly page: number }
   | { readonly kind: 'prop'; readonly page: number; readonly transition: boolean }
-  | { readonly kind: 'zoom'; readonly percent: number }
+  | { readonly kind: 'zoom'; readonly percent: number; readonly wait: boolean }
   | { readonly kind: 'width'; readonly px: number | null }
   | { readonly kind: 'hide'; readonly level: Level }
   | { readonly kind: 'show'; readonly level: Level }
@@ -129,7 +129,7 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
     { weight: 4, arbitrary: fc.constantFrom(1, 2, 3, 5, 8, 13, 21).map((n): Action => ({ kind: 'hop', n })) },
     { weight: 5, arbitrary: pageArb.map((page): Action => ({ kind: 'goTo', page })) },
     { weight: 3, arbitrary: fc.tuple(pageArb, fc.boolean()).map(([page, transition]): Action => ({ kind: 'prop', page, transition })) },
-    { weight: 3, arbitrary: fc.constantFrom(50, 80, 100, 125, 300, 400).map((percent): Action => ({ kind: 'zoom', percent })) },
+    { weight: 3, arbitrary: fc.constantFrom(50, 80, 100, 125, 300, 400).map((percent): Action => ({ kind: 'zoom', percent, wait: false })) },
     { weight: 2, arbitrary: fc.constantFrom<number | null>(null, 500, 900).map((px): Action => ({ kind: 'width', px })) },
     { weight: 4, arbitrary: level.map((l): Action => ({ kind: 'hide', level: l })) },
     { weight: 4, arbitrary: level.map((l): Action => ({ kind: 'show', level: l })) },
@@ -217,12 +217,12 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
       [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }, settle],
     ),
     vanilla(['css:width60', 'goTo:2'], [css('width60'), wait(250), goTo(2), settle]),
-    vanilla(['css:contentSized', 'zoom:300'], [css('contentSized'), wait(250), { kind: 'zoom', percent: 300 }, settle]),
+    vanilla(['css:contentSized', 'zoom:300'], [css('contentSized'), wait(250), { kind: 'zoom', percent: 300, wait: true }, settle]),
     vanilla(['css:canvasMaxWidth0', 'goTo:2'], [css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
     react(['css:inheritedProps', 'goTo:2'], [css('inheritedProps'), wait(250), goTo(2), settle]),
     vanilla(
       ['css:inheritedProps', 'css:contentSized', 'css:canvasMaxWidth0', 'zoom:50'],
-      [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), { kind: 'zoom', percent: 50 }, settle],
+      [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), { kind: 'zoom', percent: 50, wait: true }, settle],
     ),
     react(
       ['css:width60', 'ready:render:2', 'hide:container', 'show:container', 'delivered:render:2:visible'],
@@ -234,9 +234,9 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
 // Boxes whose bitmap passes pdf.js's size cap at 2x, so the clamp itself is
 // checked on every run.
 const cappedScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : [
-  { mode: 'vanilla', initial: undefined, declared: ['zoom:400'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400 }, { kind: 'wait', ms: 250 }] },
-  { mode: 'react', initial: 2, declared: ['css:contentSized', 'zoom:300', 'goTo:3'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 300 }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
-  { mode: 'vanilla', initial: undefined, declared: ['width:900', 'zoom:200'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200 }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, declared: ['zoom:400'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }] },
+  { mode: 'react', initial: 2, declared: ['css:contentSized', 'zoom:300', 'goTo:3'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 300, wait: true }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, declared: ['width:900', 'zoom:200'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }, { kind: 'wait', ms: 250 }] },
 ];
 
 const describeAction = (a: Action): string => {
@@ -245,7 +245,7 @@ const describeAction = (a: Action): string => {
     case 'hop': return `let ${a.n} microtask ticks pass`;
     case 'goTo': return `goToPage(${a.page})`;
     case 'prop': return `page prop = ${a.page}${a.transition ? ' (in a transition)' : ''}`;
-    case 'zoom': return `zoom ${a.percent}%`;
+    case 'zoom': return `zoom ${a.percent}%${a.wait ? ' once the viewer has its zoom control' : ''}`;
     case 'width': return `container width ${a.px === null ? 'default' : `${a.px}px`}`;
     case 'hide': return `hide ${a.level} (${hideHow[a.level]})`;
     case 'show': return `show ${a.level}`;
@@ -515,13 +515,19 @@ const runScenario = async (arg: {
         return undefined;
       }
       case 'zoom': {
-        const select = document.getElementById('model')?.querySelector<HTMLSelectElement>('select.zoom-select');
-        if (select) {
+        const zoomSelect = () => document.getElementById('model')?.querySelector<HTMLSelectElement>('select.zoom-select') ?? null;
+        const apply = () => {
+          const select = zoomSelect();
+          if (select === null) return;
           select.value = `${a.percent}`;
           select.dispatchEvent(new Event('change'));
           note(`zoom:${a.percent}`);
+        };
+        if (!a.wait) {
+          apply();
+          return undefined;
         }
-        return undefined;
+        return until('the zoom control to exist', () => zoomSelect() !== null).then(apply);
       }
       case 'width': {
         const el = document.getElementById('model');
