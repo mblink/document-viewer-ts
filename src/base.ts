@@ -398,7 +398,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     if (state.flight !== null && state.flight.key.page !== state.requested) cancelFlight();
     const measured = measure();
     if (measured.tag === 'hidden') {
-      if (!state.hidden && !delivering.now) rearm();
+      if (!state.hidden) rearm();
       state.hidden = true;
       return;
     }
@@ -424,28 +424,21 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   // The page box and the container are observed for the viewer's lifetime: a
   // window listener misses a tab, accordion or modal revealing the container.
-  // A notification already reports the size the observer last saw, so a
-  // zero measured while one is being delivered needs no re-arm, and observing
-  // during delivery would only raise a ResizeObserver loop error.
-  const delivering = { now: false };
-  const observer = new ResizeObserver(() => {
-    delivering.now = true;
-    try {
-      reconcile();
-    } finally {
-      delivering.now = false;
-    }
-  });
+  const observer = new ResizeObserver(reconcile);
   const observe = () => {
     observer.observe(containerDiv);
     observer.observe(pageContainer);
   };
   // Observing a box delivers its current size, so re-observing turns "it is
   // visible now" into a notification instead of waiting for a change nothing
-  // may report.
+  // may report. It runs in a task of its own: reconcile can run inside any
+  // observer's delivery, and observing there raises a ResizeObserver loop error.
   const rearm = () => {
-    observer.unobserve(pageContainer);
-    observer.observe(pageContainer);
+    setTimeout(() => {
+      if (signal.aborted) return;
+      observer.unobserve(pageContainer);
+      observer.observe(pageContainer);
+    });
   };
   observe();
 

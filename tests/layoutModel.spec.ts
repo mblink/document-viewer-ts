@@ -21,6 +21,7 @@ type Action =
   | { readonly kind: 'hold'; readonly point: Point; readonly page: number }
   | { readonly kind: 'release'; readonly point: Point; readonly page: number }
   | { readonly kind: 'race'; readonly level: Level; readonly point: Point; readonly page: number; readonly hops: number; readonly order: 'hide-first' | 'release-first' | 'goto' }
+  | { readonly kind: 'consumerObserver'; readonly target: 'page' | 'host' }
   | { readonly kind: 'teardown' };
 
 type Scenario = {
@@ -74,6 +75,7 @@ const detail = (a: Action): string => {
     case 'hold':
     case 'release': return `${a.kind}:${a.point}`;
     case 'race': return `race:${a.order}`;
+    case 'consumerObserver': return `consumerObserver:${a.target}`;
     case 'wait':
     case 'hop':
     case 'goTo':
@@ -108,6 +110,7 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
     { weight: 5, arbitrary: fc.tuple(rule, fc.boolean()).map(([r, on]): Action => ({ kind: 'css', rule: r, on })) },
     { weight: 7, arbitrary: fc.tuple(point, inRange).map(([p, page]): Action => ({ kind: 'hold', point: p, page })) },
     { weight: 8, arbitrary: fc.tuple(point, inRange).map(([p, page]): Action => ({ kind: 'release', point: p, page })) },
+    { weight: 3, arbitrary: fc.constantFrom<'page' | 'host'>('page', 'host').map((target): Action => ({ kind: 'consumerObserver', target })) },
     { weight: 1, arbitrary: fc.constant<Action>({ kind: 'teardown' }) },
   );
   const allowed = (a: Action) => !omitted.includes(a.kind) && !omitted.includes(detail(a));
@@ -161,6 +164,9 @@ const exampleScenarios: ReadonlyArray<Scenario> = !withExamples ? [] : (() => {
       vanilla([hold('getTextContent', 1), wait(250), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page'), settle])),
     ...[1, 3].map((n) =>
       react([hold('getTextContent', 1), wait(250), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight'), settle])),
+    vanilla([wait(250), { kind: 'consumerObserver', target: 'page' }, wait(250), settle]),
+    vanilla([wait(250), { kind: 'consumerObserver', target: 'host' }, wait(250), settle]),
+    react([{ kind: 'consumerObserver', target: 'page' }, wait(250), hide('wrapper'), wait(120), show('wrapper'), settle]),
     vanilla([css('width60'), wait(250), goTo(2), settle]),
     vanilla([css('contentSized'), wait(250), { kind: 'zoom', percent: 300 }, settle]),
     vanilla([css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
@@ -197,6 +203,7 @@ const describeAction = (a: Action): string => {
       return a.order === 'hide-first'
         ? `hide ${a.level} (${hideHow[a.level]}), release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, show ${a.level}, all within one frame`
         : `release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, hide ${a.level} (${hideHow[a.level]}), wait 120ms, show ${a.level}`;
+    case 'consumerObserver': return `a consumer ResizeObserver on the ${a.target === 'page' ? 'page box' : 'host'} hides the wrapper, calls goToPage and reveals it in a microtask, inside its callback`;
     case 'teardown': return 'teardown';
   }
 };
@@ -283,6 +290,8 @@ const runScenario = async (arg: {
     page,
     onPageChange: onReport,
   });
+
+  const consumer: { observer: ResizeObserver | null; calls: number } = { observer: null, calls: 0 };
 
   let requested = inEffect.page;
   let propPage = scenario.initial;
@@ -455,6 +464,24 @@ const runScenario = async (arg: {
           .then(() => { setHidden(a.level, true); return sleep(120); })
           .then(() => { setHidden(a.level, false); });
       }
+      case 'consumerObserver': {
+        const target = levelEl(a.target === 'page' ? 'page' : 'container');
+        if (life.torn || consumer.observer !== null || target === null) return undefined;
+        const observer = new ResizeObserver(() => {
+          consumer.calls += 1;
+          const wrapper = levelEl('wrapper');
+          const root = document.getElementById('model');
+          if (consumer.calls > 6 || wrapper === null || root === null) return;
+          wrapper.style.display = 'none';
+          requested = (requested % numPages) + 1;
+          inEffect.page = requested;
+          h.goToPage(root)(requested);
+          queueMicrotask(() => { wrapper.style.display = ''; });
+        });
+        observer.observe(target);
+        consumer.observer = observer;
+        return undefined;
+      }
       case 'teardown':
         if (life.torn) return undefined;
         life.torn = true;
@@ -471,6 +498,7 @@ const runScenario = async (arg: {
   }
 
   releaseAll();
+  consumer.observer?.disconnect();
   (['container', 'wrapper', 'page', 'pageWidth', 'pageHeight'] as const).forEach((l) => { setHidden(l, false); });
 
   const expected = clampPage(requested);
