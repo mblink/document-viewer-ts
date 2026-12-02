@@ -290,7 +290,7 @@ const runScenario = async (arg: {
   let tornReports = -1;
   let teardown: () => void = () => undefined;
   let update: (page: number | undefined) => void = () => undefined;
-  let transition: (page: number | undefined) => Promise<void> = () => Promise.resolve();
+  let transition: (page: number | undefined, changed: boolean) => Promise<void> = () => Promise.resolve();
 
   if (scenario.mode === 'vanilla') {
     const div = document.createElement('div');
@@ -305,10 +305,10 @@ const runScenario = async (arg: {
   } else {
     const mounted = h.mountViewer(host, reactProps(scenario.initial));
     update = (page) => { mounted.update(reactProps(page)); };
-    transition = (page) => Promise.race([
+    transition = (page, changed) => Promise.race([
       new Promise<void>((resolve) => {
         mounted.updateInTransition(reactProps(page), () => {
-          if (Number.isInteger(page)) inEffect.page = page ?? inEffect.page;
+          if (changed && Number.isInteger(page)) inEffect.page = page ?? inEffect.page;
           resolve();
         });
       }),
@@ -377,16 +377,19 @@ const runScenario = async (arg: {
         }
         h.goToPage(document.getElementById('model') ?? host)(a.page);
         return undefined;
-      case 'prop':
+      case 'prop': {
         if (scenario.mode !== 'react' || life.torn) return undefined;
-        if (!Object.is(a.page, propPage)) {
+        // A prop only asks the viewer for a page when its value changes.
+        const changed = !Object.is(a.page, propPage);
+        if (changed) {
           propPage = a.page;
           if (Number.isInteger(a.page)) requested = a.page;
         }
-        if (a.transition) return transition(a.page);
-        if (Number.isInteger(a.page)) inEffect.page = a.page;
+        if (a.transition) return transition(a.page, changed);
+        if (changed && Number.isInteger(a.page)) inEffect.page = a.page;
         update(a.page);
         return undefined;
+      }
       case 'zoom': {
         const select = document.getElementById('model')?.querySelector<HTMLSelectElement>('select.zoom-select');
         if (select) {
