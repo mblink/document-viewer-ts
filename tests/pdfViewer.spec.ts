@@ -92,12 +92,12 @@ test.describe('pdf viewer', () => {
     await expect(pageNumber).toHaveValue('4');
 
     const pageContainer = doc1.locator('.page-container');
-    await expect(pageContainer).toHaveAttribute('style', 'width: 80%;');
+    await expect.poll(() => pageContainer.evaluate((e) => e instanceof HTMLElement ? e.style.width : '')).toBe('80%');
     const zoomSelect = doc1.locator('.zoom-select');
     await expect(zoomSelect).toHaveValue('80');
     await zoomSelect.selectOption('100');
     await expect(zoomSelect).toHaveValue('100');
-    await expect(pageContainer).toHaveAttribute('style', 'width: 100%;');
+    await expect.poll(() => pageContainer.evaluate((e) => e instanceof HTMLElement ? e.style.width : '')).toBe('100%');
   });
 
   test('rapid page navigation does not race the canvas', async ({ page }) => {
