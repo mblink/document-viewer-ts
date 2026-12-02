@@ -109,6 +109,7 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = (() => {
   const zoom = (percent: number): Action => ({ kind: 'zoom', percent, wait: true });
   const reached = (point: Point, page: number): Action => ({ kind: 'reached', point, page });
   const painted = (page: number): Action => ({ kind: 'painted', page });
+  const pageInput: Action = { kind: 'pageInput' };
   const settle = wait(250);
   return [
     vanilla(['delivered:render:1:visible@a1', 'hide:container@a2', 'show:container@a4'], [painted(1), hide('container'), wait(200), show('container'), settle]),
@@ -145,10 +146,10 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = (() => {
       ['ready:getTextContent:2@hold#1', ...consumerSteps('page', 'cb#1'), 'hide:wrapper@a5', 'consumer:page:guarded@a5', 'held:wrapper@a5', 'show:wrapper@a5'],
       [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }, settle],
     ),
-    vanilla(['css:width60@a1', 'goTo:2@a3'], [css('width60'), wait(250), goTo(2), settle]),
+    vanilla(['css:width60@a1', 'goTo:2@a3'], [css('width60'), pageInput, goTo(2), settle]),
     vanilla(['css:contentSized@a1', 'zoom:300@a3'], [css('contentSized'), wait(250), zoom(300), settle]),
-    vanilla(['css:canvasMaxWidth0@a1', 'goTo:2@a3'], [css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
-    react(['css:inheritedProps@a1', 'goTo:2@a3'], [css('inheritedProps'), wait(250), goTo(2), settle]),
+    vanilla(['css:canvasMaxWidth0@a1', 'goTo:2@a3'], [css('canvasMaxWidth0'), pageInput, goTo(2), settle]),
+    react(['css:inheritedProps@a1', 'goTo:2@a3'], [css('inheritedProps'), pageInput, goTo(2), settle]),
     vanilla(
       ['css:inheritedProps@a1', 'css:contentSized@a2', 'css:canvasMaxWidth0@a3', 'zoom:50@a5'],
       [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), zoom(50), settle],
@@ -184,6 +185,7 @@ const describeAction = (a: Action): string => {
     case 'release': return `release ${a.point}(${a.page})`;
     case 'reached': return `wait until ${a.point}(${a.page}) is held by the viewer`;
     case 'painted': return `wait until page ${a.page} is painted`;
+    case 'pageInput': return 'wait until the viewer has its page input';
     case 'race':
       if (a.order === 'goto') return `release ${a.point}(${a.page}), let ${a.hops} microtask ticks pass, goToPage(${a.page + 1})`;
       return a.order === 'hide-first'

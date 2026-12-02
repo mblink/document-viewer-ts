@@ -20,6 +20,7 @@ export type Action =
   | { readonly kind: 'race'; readonly level: Level; readonly point: Point; readonly page: number; readonly hops: number; readonly order: 'hide-first' | 'release-first' | 'goto' }
   | { readonly kind: 'reached'; readonly point: Point; readonly page: number }
   | { readonly kind: 'painted'; readonly page: number }
+  | { readonly kind: 'pageInput' }
   | { readonly kind: 'consumerObserver'; readonly target: 'page' | 'host'; readonly wait: boolean }
   | { readonly kind: 'teardown' };
 
@@ -119,7 +120,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   };
 
   const runId = h.beginRun();
-  const startEvents = h.pdfEvents().length;
+  const ownEvents = () => h.pdfEvents().filter((e) => e.run === runId);
   const reported: number[] = [];
   const transient: string[] = [];
   const unreached: string[] = [];
@@ -342,7 +343,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   const holdIds = new Map<string, HoldId>();
   const released = new Set<HoldId>();
   const deliveries: ReadonlyArray<string> = ['gotPage', 'gotText', 'painted'];
-  const holdEvents = (id: HoldId) => h.pdfEvents().slice(startEvents).filter((e) => e.hold === id && e.run === runId);
+  const holdEvents = (id: HoldId) => ownEvents().filter((e) => e.hold === id);
   const holdLive = (id: HoldId) => !released.has(id) && !holdEvents(id).some((e) => deliveries.includes(e.kind));
   const until = async (what: string, done: () => boolean): Promise<boolean> => {
     const deadline = Date.now() + 5000;
@@ -465,8 +466,10 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
             if (reached) observe(holdStep(held, `ready:${a.point}:${a.page}`), () => ready() && holdLive(held), 'now');
           });
       }
+      case 'pageInput':
+        return until('the viewer to have its page input', () => pageInput() !== null).then(() => undefined);
       case 'painted': {
-        const unheld = () => h.pdfEvents().slice(startEvents).some((e) => e.kind === 'painted' && e.page === a.page && !e.hidden && e.hold === undefined);
+        const unheld = () => ownEvents().some((e) => e.kind === 'painted' && e.page === a.page && !e.hidden && e.hold === undefined);
         return until(`page ${a.page} painting`, unheld).then((done) => {
           if (done) observe(actionStep(id, `delivered:render:${a.page}:visible`), unheld, 'now');
         });
@@ -545,7 +548,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
       case 'teardown':
         if (life.torn) return undefined;
         life.torn = true;
-        tornEvents = h.pdfEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
+        tornEvents = ownEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
         tornReports = reported.length;
         teardown();
         return undefined;
@@ -579,7 +582,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
     if (life.torn) {
       if (root !== null && root.children.length > 0) out.push('the container still has children after teardown');
       if (root?.classList.contains('document-viewer-ts') === true) out.push('the container is still marked as a viewer after teardown');
-      const work = h.pdfEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
+      const work = ownEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
       if (work !== tornEvents) out.push(`${work - tornEvents} pdf calls happened after teardown`);
       if (reported.length !== tornReports) out.push('a page was reported after teardown');
       if (root !== null && hostProps(root).length > 0) out.push(`the container keeps ${hostProps(root).join(', ')} after teardown`);
@@ -634,7 +637,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   }
 
   const out = [...last, ...unreached, ...missing];
-  const events = h.pdfEvents().slice(startEvents);
+  const events = ownEvents();
   const bad = events.filter((e) => e.hidden && (e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText'));
   if (bad.length > 0) out.push(`pdf work while the page box measured 0: ${bad.map((e) => `${e.kind}(${e.page})`).join(', ')}`);
   reported.forEach((p, i) => { if (i > 0 && reported[i - 1] === p) out.push(`page ${p} was reported twice in a row`); });

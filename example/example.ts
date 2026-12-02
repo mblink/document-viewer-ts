@@ -15,7 +15,7 @@ export type PdfEvent = {
   readonly page: number;
   readonly hidden: boolean;
   readonly hold: HoldId | undefined;
-  readonly run: number | undefined;
+  readonly run: number;
 };
 
 type MountedViewer = {
@@ -91,8 +91,8 @@ const boxesHidden = (): boolean => {
 
 const listeners = new Set<(event: PdfEvent) => void>();
 
-const record = (kind: PdfEvent['kind'], page: number, held: Held | undefined): void => {
-  const event: PdfEvent = { kind, page, hidden: boxesHidden(), hold: held?.id, run: held?.run };
+const record = (kind: PdfEvent['kind'], page: number, held: Held | undefined, run: number): void => {
+  const event: PdfEvent = { kind, page, hidden: boxesHidden(), hold: held?.id, run };
   events.push(event);
   listeners.forEach((listener) => { listener(event); });
 };
@@ -101,7 +101,7 @@ const watchPdfEvents = (listener: (event: PdfEvent) => void): (() => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 };
-type Held = { readonly id: HoldId | undefined; readonly run: number; readonly gate: Promise<void> };
+type Held = { readonly id: HoldId | undefined; readonly gate: Promise<void> };
 const runs = { current: 0 };
 const beginRun = (): number => {
   runs.current += 1;
@@ -111,12 +111,13 @@ const holds = new Map<string, Held>();
 const holdKey = (point: HoldPoint, page: number) => `${point}:${page}`;
 
 // Every event of a call carries the id of the hold that was in place when the
-// call was made and the run that placed it, so a test can tell whose hold an
-// event belongs to even when a later run reuses the hold's id.
+// call was made, and every event, held or not, carries the run the call was
+// made in, so a test can tell whose event it is even when a later run reuses
+// a hold's id or a call of an earlier run settles late.
 const hold = (point: HoldPoint, page: number, id?: HoldId): (() => void) => {
   const key = holdKey(point, page);
   const release = { run: noop };
-  holds.set(key, { id, run: runs.current, gate: new Promise<void>((resolve) => { release.run = resolve; }) });
+  holds.set(key, { id, gate: new Promise<void>((resolve) => { release.run = resolve; }) });
   return () => {
     holds.delete(key);
     release.run();
@@ -140,14 +141,14 @@ const afterRenderSettles = (page: number, run: () => void): void => {
 // A held render settles only once released, as one that is slow to finish
 // does; its paint finishes meanwhile and is recorded as paintReady. A cancel
 // while held is recorded and applies on release.
-const instrumentRender = (task: RenderTask, page: number, held: Held | undefined): void => {
+const instrumentRender = (task: RenderTask, page: number, held: Held | undefined, run: number): void => {
   const gate = held?.gate;
   const real = task.promise;
-  real.then(() => { record('paintReady', page, held); }, noop);
+  real.then(() => { record('paintReady', page, held, run); }, noop);
   const cancelled = { value: false };
   const cancelReal = task.cancel.bind(task);
   task.cancel = (extraDelay?: number) => {
-    record('cancel', page, held);
+    record('cancel', page, held, run);
     cancelled.value = true;
     cancelReal(extraDelay);
   };
@@ -159,7 +160,7 @@ const instrumentRender = (task: RenderTask, page: number, held: Held | undefined
     });
   Object.defineProperty(task, 'promise', { value: promise });
   settledRenders.set(page, promise);
-  promise.then(() => { record('painted', page, held); }, noop);
+  promise.then(() => { record('painted', page, held, run); }, noop);
 };
 
 const isDocumentProto = (proto: unknown): proto is PDFDocumentProxy =>
@@ -189,12 +190,13 @@ const installHooks = async (): Promise<void> => {
 
   const originalGetPage = docProto.getPage;
   docProto.getPage = async function (pageNumber: number) {
+    const run = runs.current;
     const held = holds.get(holdKey('getPage', pageNumber));
-    record('getPage', pageNumber, held);
+    record('getPage', pageNumber, held, run);
     const pdfPage = await originalGetPage.call(this, pageNumber);
-    record('pageReady', pageNumber, held);
+    record('pageReady', pageNumber, held, run);
     await held?.gate;
-    record('gotPage', pageNumber, held);
+    record('gotPage', pageNumber, held, run);
     return pdfPage;
   };
 
@@ -204,27 +206,29 @@ const installHooks = async (): Promise<void> => {
   // once the hold lets it through.
   const originalGetTextContent = pageProto.getTextContent;
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
+    const run = runs.current;
     const held = holds.get(holdKey('getTextContent', this.pageNumber));
-    record('getText', this.pageNumber, held);
+    record('getText', this.pageNumber, held, run);
     const content = await originalGetTextContent.call(this, params);
-    record('textReady', this.pageNumber, held);
+    record('textReady', this.pageNumber, held, run);
     await held?.gate;
-    record('gotText', this.pageNumber, held);
+    record('gotText', this.pageNumber, held, run);
     return content;
   };
 
   const originalRender = pageProto.render;
   pageProto.render = function (params: Parameters<PDFPageProxy['render']>[0]) {
+    const run = runs.current;
     const task = originalRender.call(this, params);
     const held = holds.get(holdKey('render', this.pageNumber));
-    record('render', this.pageNumber, held);
-    instrumentRender(task, this.pageNumber, held);
+    record('render', this.pageNumber, held, run);
+    instrumentRender(task, this.pageNumber, held, run);
     return task;
   };
 
   const originalCleanup = pageProto.cleanup;
   pageProto.cleanup = function (resetStats?: boolean) {
-    record('cleanup', this.pageNumber, undefined);
+    record('cleanup', this.pageNumber, undefined, runs.current);
     return originalCleanup.call(this, resetStats);
   };
 };
