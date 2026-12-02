@@ -362,6 +362,10 @@ test.describe('pdf viewer', () => {
   });
 
   test('a container revealed after render still paints', async ({ page }) => {
+    // The harness page renders no viewer of its own, so every pdf event after
+    // this point belongs to the probe.
+    await page.goto('./harness.html');
+    await page.evaluate(() => window.documentViewerHarness.hooksReady);
     const result = await page.evaluate(async (fixtureUrl) => {
       const { renderDocument, workerSrc } = window.documentViewerHarness;
       const host = document.createElement('div');
@@ -373,17 +377,23 @@ test.describe('pdf viewer', () => {
       host.appendChild(div);
       document.body.appendChild(host);
 
+      const start = window.documentViewerHarness.pdfEvents().length;
       renderDocument(workerSrc)(div);
       await window.wait(3000);
       const whileHidden = div.querySelectorAll('.textLayer span').length;
+      const beforeReveal = window.documentViewerHarness.pdfEvents().slice(start);
 
       // A tab, accordion or modal opening fires no window resize event.
+      const revealedAt = window.documentViewerHarness.pdfEvents().length;
       host.style.display = 'block';
       await window.wait(3000);
+      const afterReveal = window.documentViewerHarness.pdfEvents().slice(revealedAt);
       const shown = div.querySelector('canvas');
       const layer = div.querySelector('.text-layer > .textLayer');
       return {
         whileHidden,
+        workWhileHidden: beforeReveal.filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length,
+        paintedAfterReveal: afterReveal.some((e) => e.kind === 'painted' && !e.hidden),
         width: shown instanceof HTMLCanvasElement ? shown.width : -1,
         layerWidth: layer === null ? -1 : Math.round(layer.getBoundingClientRect().width),
         canvasCss: shown === null ? -1 : Math.round(shown.getBoundingClientRect().width),
@@ -391,6 +401,8 @@ test.describe('pdf viewer', () => {
     }, fixture);
 
     expect(result.whileHidden).toBe(0);
+    expect(result.workWhileHidden).toBe(0);
+    expect(result.paintedAfterReveal).toBe(true);
     expect(result.width).toBeGreaterThan(0);
     expect(Math.abs(result.layerWidth - result.canvasCss)).toBeLessThanOrEqual(2);
   });
