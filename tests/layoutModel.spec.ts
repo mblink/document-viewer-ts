@@ -35,16 +35,20 @@ type Step =
   | `hide:${Level}`
   | `show:${Level}`
   | `css:${Rule}`
-  | `consumer:${'page' | 'host'}:${'hide' | 'navigate' | 'reveal'}`;
+  | `held:${Level}`
+  | `consumer:${'page' | 'host'}:${'hide' | 'navigate' | 'reveal' | 'guarded'}`;
 
 type Scenario = {
   readonly mode: 'vanilla' | 'react';
   readonly initial: number | undefined;
   readonly actions: ReadonlyArray<Action>;
   readonly declared?: ReadonlyArray<Step>;
+  readonly mustCap?: true;
 };
 
 type FixedScenario = Scenario & { readonly declared: readonly [Step, ...Step[]] };
+
+type CappedScenario = FixedScenario & { readonly mustCap: true };
 
 type Check = 'bitmap' | 'textlayer' | 'displayed' | 'hidden-work' | 'reports' | 'teardown' | 'host-props' | 'errors';
 const allChecks: ReadonlyArray<Check> = ['bitmap', 'textlayer', 'displayed', 'hidden-work', 'reports', 'teardown', 'host-props', 'errors'];
@@ -213,7 +217,7 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
     vanilla(['delivered:render:1:visible', ...consumerSteps('host')], [painted(1), consumer('host'), settle]),
     react([...consumerSteps('page'), 'hide:wrapper', 'show:wrapper'], [consumer('page'), hide('wrapper'), wait(120), show('wrapper'), settle]),
     vanilla(
-      ['ready:getTextContent:2', ...consumerSteps('page'), 'hide:wrapper', 'show:wrapper'],
+      ['ready:getTextContent:2', ...consumerSteps('page'), 'hide:wrapper', 'consumer:page:guarded', 'held:wrapper', 'show:wrapper'],
       [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }, settle],
     ),
     vanilla(['css:width60', 'goTo:2'], [css('width60'), wait(250), goTo(2), settle]),
@@ -233,10 +237,10 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
 
 // Boxes whose bitmap passes pdf.js's size cap at 2x, so the clamp itself is
 // checked on every run.
-const cappedScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : [
-  { mode: 'vanilla', initial: undefined, declared: ['zoom:400'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }] },
-  { mode: 'react', initial: 2, declared: ['css:contentSized', 'zoom:300', 'goTo:3'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 300, wait: true }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
-  { mode: 'vanilla', initial: undefined, declared: ['width:900', 'zoom:200'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }, { kind: 'wait', ms: 250 }] },
+const cappedScenarios: ReadonlyArray<CappedScenario> = !withExamples ? [] : [
+  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['zoom:400'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }] },
+  { mode: 'react', initial: 2, mustCap: true, declared: ['css:contentSized', 'zoom:400', 'goTo:3'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['width:900', 'zoom:200'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }, { kind: 'wait', ms: 250 }] },
 ];
 
 const describeAction = (a: Action): string => {
@@ -278,6 +282,7 @@ const describeScenario = (s: Scenario): string =>
     `${s.mode} viewer, initial page ${s.initial}`,
     ...s.actions.map((a, i) => `  ${i + 1}. ${describeAction(a)}`),
     ...(s.declared === undefined ? [] : [`  declared steps: ${s.declared.join(', ')}`]),
+    ...(s.mustCap === undefined ? [] : ['  the uncapped bitmap must exceed the pixel cap']),
   ].join('\n');
 
 // Everything below the evaluate boundary runs in the page, against the built
@@ -493,6 +498,7 @@ const runScenario = async (arg: {
   };
 
   const setHidden = (level: Level, hidden: boolean) => {
+    if (!hidden) observe(`held:${level}`, () => collapsed(level), 'now');
     applyHidden(level, hidden);
     observe(`${hidden ? 'hide' : 'show'}:${level}`, () => hidden ? collapsed(level) : laidOut(level), 'now');
   };
@@ -685,7 +691,10 @@ const runScenario = async (arg: {
             const wrapper = levelEl('wrapper');
             const root = document.getElementById('model');
             if (consumer.calls > 6 || wrapper === null || root === null) return;
-            if (!rendered(wrapper)) return;
+            if (!rendered(wrapper)) {
+              observe(`consumer:${a.target}:guarded`, () => !rendered(wrapper), 'now');
+              return;
+            }
             wrapper.style.display = 'none';
             observe(`consumer:${a.target}:hide`, () => !rendered(wrapper), 'now');
             requested = (requested % numPages) + 1;
@@ -782,6 +791,7 @@ const runScenario = async (arg: {
       const w = bw * factor;
       const h2 = bh * factor;
       const fit = Math.min(1, Math.sqrt(2 ** 25 / (w * h2)), 32767 / w, 32767 / h2);
+      if (scenario.mustCap !== undefined && fit === 1) out.push(`the uncapped bitmap ${Math.round(w)}x${Math.round(h2)} for a ${bw}x${bh} box does not exceed the pdf.js size cap`);
       const round = fit === 1 ? Math.round : Math.floor;
       const ew = Math.max(1, round(w * fit));
       const eh = Math.max(1, round(h2 * fit));
