@@ -1,7 +1,4 @@
 div.document-viewer-ts.viewer-container {
-  /* Overridden inline with the measured page box width over the page's natural width. */
-  --scale-factor: 1;
-
   background: linear-gradient(#ffffff,#edebe9);
   border: 1px solid #e1e1e1;
   display: flex;
@@ -70,6 +67,9 @@ div.document-viewer-ts.viewer-container {
 }
 
 .document-viewer-ts .text-layer {
+  /* Overridden inline with the measured page box width over the page's natural width. */
+  --scale-factor: 1;
+
   bottom: 0;
   color: transparent;
   left: 0;

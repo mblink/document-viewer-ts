@@ -361,7 +361,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
           return resume(paint(flight, pdfPage, natural).promise, () =>
             resume(pdfPage.getTextContent(), (textContent) => {
               const scale = flight.key.width / natural.width;
-              (containerDiv as HTMLElement).style.setProperty('--scale-factor', `${scale}`);
+              textLayerDiv.style.setProperty('--scale-factor', `${scale}`);
               return resume(scaleTextLayer(textContent, pdfPage, scale), (textLayer) => {
                 textLayerDiv.replaceChildren(textLayer);
                 show(flight, { key: flight.key, pdfPage });
@@ -465,7 +465,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     wrapperDiv.remove();
     containerDiv.classList.remove('document-viewer-ts');
     containerDiv.removeAttribute('tabIndex');
-    (containerDiv as HTMLElement).style.removeProperty('--scale-factor');
     loadingTask.destroy().catch(noop);
   });
 

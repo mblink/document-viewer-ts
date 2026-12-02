@@ -89,7 +89,7 @@ The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettl
 | `textlayer` | the text layer matches the box size and `--scale-factor` is the box width over the page width |
 | `hidden-work` | no `getPage`, `render` or `getTextContent` call was made while the box measured zero in either dimension (the harness stamps every event with `hidden`) |
 | `reports` | each report, when it fires, equals the request in effect (committed props for a React transition) and the box is non-zero at that moment; no consecutive duplicates; the last report is the displayed page |
-| `host-props` | the viewer wrote no custom property but `--scale-factor` onto the caller's container, and none is left after teardown |
+| `host-props` | the viewer wrote no custom property onto the caller's container, during the run or after teardown |
 | `errors` | no console error, uncaught error or ResizeObserver loop error during the sequence |
 | `teardown` | after teardown: no children, no viewer class, no pdf call, no report |
 

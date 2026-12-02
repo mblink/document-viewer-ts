@@ -477,7 +477,7 @@ const runScenario = async (arg: {
   const dpr = window.devicePixelRatio;
 
   const hostProps = (root: HTMLElement): ReadonlyArray<string> =>
-    Array.from(root.style).filter((name) => name.startsWith('--') && name !== '--scale-factor');
+    Array.from(root.style).filter((name) => name.startsWith('--'));
 
   const stateChecks = (): string[] => {
     const out: string[] = [];
@@ -533,7 +533,7 @@ const runScenario = async (arg: {
       else if (Math.abs(rect.width - bw) > 1.5 || Math.abs(rect.height - bh) > 1.5) {
         out.push(`the text layer is ${rect.width}x${rect.height} in a ${bw}x${bh} box`);
       }
-      const factor = Number(root.style.getPropertyValue('--scale-factor'));
+      const factor = Number(root.querySelector<HTMLElement>('.text-layer')?.style.getPropertyValue('--scale-factor'));
       if (!(Math.abs(factor - bw / arg.pageWidth) < 0.002)) out.push(`--scale-factor is ${factor}, not ${bw / arg.pageWidth}`);
     }
     return out;
