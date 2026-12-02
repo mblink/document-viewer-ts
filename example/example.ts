@@ -9,7 +9,7 @@ type ViewerProps = ComponentProps<typeof Viewer>;
 
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 type PdfEvent = {
-  readonly kind: 'getPage' | 'gotPage' | 'getText' | 'textReady' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
+  readonly kind: 'getPage' | 'pageReady' | 'gotPage' | 'getText' | 'textReady' | 'gotText' | 'render' | 'paintReady' | 'cancel' | 'painted' | 'cleanup';
   readonly page: number;
   readonly hidden: boolean;
 };
@@ -30,6 +30,7 @@ declare global {
       mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
       renderDocument: typeof renderDocument;
       pdfEvents: () => ReadonlyArray<PdfEvent>;
+      watchPdfEvents: (listener: (event: PdfEvent) => void) => () => void;
       renderDocumentWith: typeof renderDocumentWith;
       workerSrc: string;
     };
@@ -77,8 +78,17 @@ const boxesHidden = (): boolean => {
   return boxes.length > 0 && boxes.every((box) => box.offsetWidth === 0 || box.offsetHeight === 0);
 };
 
+const listeners = new Set<(event: PdfEvent) => void>();
+
 const record = (kind: PdfEvent['kind'], page: number): void => {
-  events.push({ kind, page, hidden: boxesHidden() });
+  const event: PdfEvent = { kind, page, hidden: boxesHidden() };
+  events.push(event);
+  listeners.forEach((listener) => { listener(event); });
+};
+
+const watchPdfEvents = (listener: (event: PdfEvent) => void): (() => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 };
 const holds = new Map<string, Promise<void>>();
 const holdKey = (point: HoldPoint, page: number) => `${point}:${page}`;
@@ -108,11 +118,12 @@ const afterRenderSettles = (page: number, run: () => void): void => {
 };
 
 // A held render settles only once released, as one that is slow to finish
-// does; a cancel while held is recorded and applies on release.
+// does; its paint finishes meanwhile and is recorded as paintReady. A cancel
+// while held is recorded and applies on release.
 const instrumentRender = (task: RenderTask, page: number): void => {
   const gate = holds.get(holdKey('render', page));
   const real = task.promise;
-  real.then(noop, noop);
+  real.then(() => { record('paintReady', page); }, noop);
   const cancelled = { value: false };
   const cancelReal = task.cancel.bind(task);
   task.cancel = (extraDelay?: number) => {
@@ -159,14 +170,18 @@ const installHooks = async (): Promise<void> => {
   const originalGetPage = docProto.getPage;
   docProto.getPage = async function (pageNumber: number) {
     record('getPage', pageNumber);
-    await holds.get(holdKey('getPage', pageNumber));
+    const gate = holds.get(holdKey('getPage', pageNumber));
     const pdfPage = await originalGetPage.call(this, pageNumber);
+    record('pageReady', pageNumber);
+    await gate;
     record('gotPage', pageNumber);
     return pdfPage;
   };
 
   // The call runs at once and only its result is held, so a released call
   // resumes its caller within microtasks rather than after a worker round trip.
+  // A result is recorded as ready once the worker has answered and as delivered
+  // once the hold lets it through.
   const originalGetTextContent = pageProto.getTextContent;
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
     record('getText', this.pageNumber);
@@ -201,6 +216,7 @@ window.documentViewerHarness = {
   hooksReady: installHooks(),
   mountViewer,
   pdfEvents: () => events.slice(),
+  watchPdfEvents,
   renderDocument,
   renderDocumentWith,
   workerSrc,
