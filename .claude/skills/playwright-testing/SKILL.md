@@ -95,26 +95,37 @@ The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettl
 
 ### Declared steps in fixed scenarios
 
-A fixed scenario passes by ending on the right page, which it also does when the thing it names never happened: a hold released before the call returned, a consumer observer that never fired, an observer attached to a box that did not exist yet, a zoom whose handler did nothing. So every fixed scenario (`FixedScenario`, whose `declared` list is a required non-empty tuple) lists the steps it claims to exercise, in order. **Steps are observed outcomes, never dispatches**: the only producers are the viewer's own pdf events and `observe(step, probe, patience)`, whose probe reads the effect off the page, so a step cannot be recorded for an action that merely ran. Each kind and what records it:
+A fixed scenario passes by ending on the right page, which it also does when the thing it names never happened: a hold released before the call returned, a consumer observer that never fired, an observer attached to a box that did not exist yet, a zoom whose handler did nothing. So every fixed scenario (`FixedScenario`, whose `declared` list is a required non-empty tuple) lists the steps it claims to exercise, in order. **Steps are observed outcomes, never dispatches**: the only producers are a held call's own pdf events and `observe(step, probe, patience)`, whose probe reads the effect off the page, so a step cannot be recorded for an action that merely ran.
+
+**Every step carries the id of the cause that produced it** (`<step>@<id>`), and a declared step is satisfied only by the same step from the same cause. A step from another hold, another callback or another action never counts, which is what stops cleanup, a later action or a different delivery from satisfying a step by accident. The ids are assigned when the cause starts:
+
+| Id | Cause | Where it comes from |
+| --- | --- | --- |
+| `aN` | the Nth action of the scenario (`a1` is the first) | the action's position; every `hide`/`show`/`held`/`css`/`width`/`zoom`/`goTo` step, and the `delivered` step of a `painted` action, carries the id of the action that dispatched it (a `race` or `flicker` is one action) |
+| `hold#N` | the hold placed by action N | the harness stamps every pdf event of a call with the hold that was in place when the call was made (`PdfEvent.hold`); `ready` and `delivered` steps carry it |
+| `cb#N` | the Nth invocation of the consumer's `ResizeObserver` callback | `hide`, `navigate`, `reveal` and `guarded` of one invocation share its id, so a reveal from another callback never completes a hide and navigate from this one |
+
+`Step` is a union of template literal types, one per id kind, so a step kind cannot be stamped with the wrong kind of id, and the recorders (`actionStep`, `holdStep`, `callbackStep`) are the only code that builds one. Each kind, what records it, and what it does and does not verify:
 
 | Step | Recorded when |
 | --- | --- |
-| `ready:<point>:<page>` | the viewer's pdf call for that page has reached its hold (a pdf event) |
-| `delivered:<point>:<page>:collapsed\|visible` | the result reached the viewer, stamped with whether the box measured zero at that moment (a pdf event) |
-| `hide:<level>` | the level's box measures zero (no client rects for `display:none`, width 0 or height 0 for a one-axis collapse) |
-| `held:<level>` | the level still measures collapsed immediately before its explicit show |
-| `show:<level>` | the level's box measures non-zero |
-| `css:<rule>` | the rule's computed effect reads back (wrapper width 60% of its parent, `max-width: 420px`, canvas `max-width: 0px`, `--dvts-page-width: 0px` on the container) |
-| `width:<px>` | the container's computed width is that many px |
-| `zoom:<n>` | the zoom control reads `n` and the viewer has applied it to the page box (`width: n%`) |
-| `goTo:<p>` | the viewer's page input reads `p` and differed before the call |
-| `consumer:<target>:hide` / `reveal` | the wrapper measures not rendered / rendered, read inside the consumer's callback or its microtask |
-| `consumer:<target>:navigate` | the viewer's page input reads the requested page |
-| `consumer:<target>:guarded` | the consumer's callback ran while the wrapper was not rendered and returned without acting |
+| `ready:<point>:<page>@hold#N` | a `reached` action finds the pdf event of hold N for that page (the call is at its hold) and hold N is still live: not released by the scenario and not yet delivered |
+| `delivered:<point>:<page>:collapsed\|visible@hold#N` | the result of a call made under hold N reached the viewer, stamped with whether the box measured zero at that moment (a pdf event) |
+| `delivered:render:<page>:visible@aN` | a `painted` action finds the page's unheld paint delivered while the box measured non-zero |
+| `hide:<level>@aN` | the level's box measures zero right after action N (no client rects for `display:none`, width 0 or height 0 for a one-axis collapse) |
+| `held:<level>@aN` | the level still measures collapsed immediately before action N's show |
+| `show:<level>@aN` | the level's box measures non-zero right after action N |
+| `css:<rule>@aN` | the rule's computed effect reads back while action N's window is open (wrapper width 60% of its parent, `max-width: 420px`, canvas `max-width: 0px`, `--dvts-page-width: 0px` on the container); the window ends when the rule is toggled again |
+| `width:<px>@aN` | the container's computed width is that many px right after action N |
+| `zoom:<n>@aN` | the zoom control reads `n` and the viewer has applied it to the page box (`width: n%`) right after action N |
+| `goTo:<p>@aN` | the viewer's page input read something else when action N started and reads `p` (clamped) while the window is open; the window ends at the next page request. This checks the input the viewer exposes, not that the page rendered |
+| `consumer:<target>:hide@cb#N` / `reveal@cb#N` | the wrapper measures not rendered / rendered, read inside callback N or its microtask |
+| `consumer:<target>:navigate@cb#N` | the page input read something else when callback N started and reads the requested page (clamped) while the window is open; the window ends at the next page request |
+| `consumer:<target>:guarded@cb#N` | callback N ran while the wrapper was not rendered and returned without acting |
 
-A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Never add a step recorded where the action is dispatched, and never let the end-of-run cleanup record one: it uses `applyHidden`, which records nothing. A scenario meant to hit the bitmap cap sets `mustCap` and fails when its uncapped bitmap does not exceed the cap. Randomized scenarios declare nothing and are not observed, so their layout is exactly the unobserved one.
+A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Recording closes when the last action has run and before the cleanup begins: the cleanup releases every hold and shows every level, and nothing it causes is recorded, so a scenario that needs a delivery must release the hold itself and wait for the delivery. Never add a step recorded where the action is dispatched, and never record from the cleanup (it uses `applyHidden`, which records nothing). A scenario meant to hit the bitmap cap sets `mustCap` and fails when its uncapped bitmap does not exceed the cap. Randomized scenarios declare nothing and are not observed, so their layout is exactly the unobserved one.
 
-When you add a fixed scenario, declare the steps its name depends on, not just the actions it runs, and wait for the thing to exist (`reached`, `painted`, `consumerObserver` with `wait`) instead of sleeping. Check the declaration with a mutation that skips the step (release after the restore, a callback that returns at once): the scenario must fail with the message above.
+When you add a fixed scenario, declare the steps its name depends on, not just the actions it runs, and wait for the thing to exist (`reached`, `painted`, `consumerObserver` with `wait`) instead of sleeping. Check the declaration with a mutation that skips the step (release after the restore, a callback that returns at once, a release left to the cleanup, a reveal from another callback, a goTo to the page the input already shows): the scenario must fail with the message above.
 
 Running it:
 
@@ -126,14 +137,14 @@ MODEL_SEED=123 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts -g "
 
 `MODEL_SEED` is the first seed (default 20260601), `MODEL_SEEDS` how many consecutive seeds, `MODEL_RUNS` the sequences per seed. Each seed is its own test, named with the seed; the 2x test uses `MODEL_SEED + 7919`, so it is not a prefix of the 1x run. A test that runs fewer sequences than configured, or that fast-check interrupts on its time limit, fails. `MODEL_SKIP=bitmap,host-props` drops check groups, `MODEL_OMIT=hide:container,css:canvasMaxWidth0,race:goto` drops action kinds (`kind`, or `kind:level`, `kind:point`, `css:rule`, `race:order`) and `MODEL_EXAMPLES=off` drops the fixed scenarios; use them to look past a known failure. They are refused when `CI` is set, and never commit with one set.
 
-Reading a failure: fast-check shrinks to the smallest action list. The `[cause]` lists it, one numbered action per line, then the violated invariants, for example:
+Reading a failure: fast-check shrinks to the smallest action list. The `[cause]` lists it, one action per line (`aN` is the action's id), then the violated invariants, for example:
 
 ```text
 vanilla viewer, initial page undefined
-  1. hold getTextContent(2)
-  2. goToPage(2)
-  3. wait 250ms
-  4. hide pageWidth (width 0, height kept), release getTextContent(2), let 5 microtask ticks pass, show pageWidth, all within one frame
+  a1. hold getTextContent(2)
+  a2. goToPage(2)
+  a3. wait 250ms
+  a4. hide pageWidth (width 0, height kept), release getTextContent(2), let 5 microtask ticks pass, show pageWidth, all within one frame
 page 2 is requested but no page is displayed
 ```
 
