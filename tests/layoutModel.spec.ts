@@ -212,6 +212,10 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = !withExamples ? [] : (() 
     vanilla(['delivered:render:1:visible', ...consumerSteps('page')], [painted(1), consumer('page'), settle]),
     vanilla(['delivered:render:1:visible', ...consumerSteps('host')], [painted(1), consumer('host'), settle]),
     react([...consumerSteps('page'), 'hide:wrapper', 'show:wrapper'], [consumer('page'), hide('wrapper'), wait(120), show('wrapper'), settle]),
+    vanilla(
+      ['ready:getTextContent:2', ...consumerSteps('page'), 'hide:wrapper', 'show:wrapper'],
+      [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }, settle],
+    ),
     vanilla(['css:width60', 'goTo:2'], [css('width60'), wait(250), goTo(2), settle]),
     vanilla(['css:contentSized', 'zoom:300'], [css('contentSized'), wait(250), { kind: 'zoom', percent: 300 }, settle]),
     vanilla(['css:canvasMaxWidth0', 'goTo:2'], [css('canvasMaxWidth0'), wait(250), goTo(2), settle]),
@@ -599,7 +603,7 @@ const runScenario = async (arg: {
             consumer.calls += 1;
             const wrapper = levelEl('wrapper');
             const root = document.getElementById('model');
-            if (consumer.calls > 6 || wrapper === null || root === null) return;
+            if (consumer.calls > 6 || wrapper === null || root === null || wrapper.getClientRects().length === 0) return;
             wrapper.style.display = 'none';
             note(`consumer:${a.target}:hide`);
             requested = (requested % numPages) + 1;
