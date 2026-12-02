@@ -76,7 +76,7 @@ The shared root cause: **the assertion measures something the code guarantees fo
 
 Not every guard can be covered. A superseded text-layer run landing last under pdf.js 6 has no failing control on geometry: the layer is sized by CSS, so identical geometry results. Content can differ, which is why page-API tests compare text. Say so rather than writing an assertion that merely passes.
 
-The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettles`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage`, `getTextContent` or `render` — and observes `render`, `cancel`, `painted`, `gotText` and `cleanup` calls without sleeping. A held `getTextContent` runs at once and holds only its result, so release resumes the viewer within microtasks. A held `render` settles only on release and records a `cancel` that arrives meanwhile. `afterRenderSettles(page, fn)` runs `fn` one microtask after the viewer's own reaction to that render settling, which is how a test lands a navigation between two microtasks of the viewer. To wait for the effect of a released call, wait for its event and then a macrotask (`flush`), not a sleep.
+The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettles`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage`, `getTextContent` or `render` — and observes `render`, `cancel`, `painted`, `gotText` and `cleanup` calls without sleeping. A held `getPage` or `getTextContent` runs at once and holds only its result (recorded as `pageReady` / `textReady`, then `gotPage` / `gotText` on release), so release resumes the viewer within microtasks. A held `render` records `paintReady` when the real paint has finished. A held `render` settles only on release and records a `cancel` that arrives meanwhile. `afterRenderSettles(page, fn)` runs `fn` one microtask after the viewer's own reaction to that render settling, which is how a test lands a navigation between two microtasks of the viewer. To wait for the effect of a released call, wait for its event and then a macrotask (`flush`), not a sleep.
 
 ## The layout model test
 
@@ -92,6 +92,12 @@ The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `afterRenderSettl
 | `host-props` | the viewer wrote no custom property onto the caller's container, during the run or after teardown |
 | `errors` | no console error, uncaught error or ResizeObserver loop error during the sequence |
 | `teardown` | after teardown: no children, no viewer class, no pdf call, no report |
+
+### Declared steps in fixed scenarios
+
+A fixed scenario passes by ending on the right page, which it also does when the thing it names never happened: a hold released before the call returned, a consumer observer that never fired, an observer attached to a box that did not exist yet. So every fixed scenario (`FixedScenario`, whose `declared` list is a required non-empty tuple) lists the steps it claims to exercise, in order, and the harness records each as it happens: `ready:<point>:<page>` (the held result exists, so a release delivers at once), `delivered:<point>:<page>:collapsed|visible` (the result reached the viewer, stamped with whether the box measured zero at that moment), `hide:` / `show:` / `css:` / `goTo:` / `zoom:` / `width:`, and `consumer:<target>:hide|navigate|reveal` from inside the consumer's callback. A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Randomized scenarios declare nothing; their steps vary by design.
+
+When you add a fixed scenario, declare the steps its name depends on, not just the actions it runs, and wait for the thing to exist (`reached`, `painted`, `consumerObserver` with `wait`) instead of sleeping. Check the declaration with a mutation that skips the step (release after the restore, a callback that returns at once): the scenario must fail with the message above.
 
 Running it:
 
@@ -116,7 +122,7 @@ page 2 is requested but no page is displayed
 
 Replay it by hand: actions in a row run in one task unless they are a `wait` or a `hop`. The counterexample line above the cause also prints the seed and `path`; passing `{ seed, path }` to `fc.assert` replays that exact case. A failing fixed scenario is listed as is, not shrunk, and every failing one is listed. Shrinking is cut off after 100s, so a very long failure may print a longer list than the minimum.
 
-The negative control applies to the model too. Removing the `delivering` guard in `reconcile()` makes `errors` fail with a persistent hide; removing `rearm()` makes a hide, request, reveal sequence strand; dropping the `resume()` layout check makes `reports` fail with a release followed by a hide. When you fix a model failure, keep the fix only if removing it brings the same sequence back.
+The negative control applies to the model too. Removing `rearm()` makes a hide, request, reveal sequence strand; dropping the `resume()` layout check makes `reports` fail with a release followed by a hide. When you fix a model failure, keep the fix only if removing it brings the same sequence back.
 
 ## The DOM contract
 
