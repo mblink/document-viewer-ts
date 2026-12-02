@@ -25,8 +25,8 @@ The viewer has three independent failure surfaces. Identify which one before for
 
 | Symptom | Layer | Where to look |
 | --- | --- | --- |
-| Blank/garbled canvas, `Cannot use the same canvas...` | Render | `run` / `paint` — the `canvasFree` wait and the flight's `isCurrent` checks |
-| Text misaligned, unselectable, or doubled | Text layer | `scaleTextLayer`, the flight's `isCurrent`, and the scale custom properties in `styles/styles.css` — compare against `node_modules/pdfjs-dist/web/pdf_viewer.css` |
+| Blank/garbled canvas, `Cannot use the same canvas...` | Render | `run` / `paint` — the `canvasFree` wait and the render's `isCurrent` checks |
+| Text misaligned, unselectable, or doubled | Text layer | `scaleTextLayer`, the render's `isCurrent`, and the scale custom properties in `styles/styles.css` — compare against `node_modules/pdfjs-dist/web/pdf_viewer.css` |
 | Wrong page number, controls out of sync | Controls | `state.requested` vs `state.shown` vs what the DOM shows |
 | 404s for `.wasm` / `_nowasm_fallback.js` | Asset wiring | `wasmUrlFor`, and the consumer's static mounts |
 | Works on the first page, breaks after navigation | Lifecycle | Superseded renders — `viewer-lifecycle` |

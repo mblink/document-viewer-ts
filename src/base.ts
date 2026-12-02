@@ -94,7 +94,7 @@ type Stage =
   | { readonly tag: 'fetched'; readonly pdfPage: PDFPageProxy }
   | { readonly tag: 'painting'; readonly pdfPage: PDFPageProxy; readonly task: RenderTask };
 
-type Flight = {
+type Render = {
   key: RenderKey;
   stage: Stage;
 };
@@ -110,7 +110,7 @@ type Screen =
 
 type Slot =
   | { readonly tag: 'idle' }
-  | { readonly tag: 'flying'; readonly flight: Flight };
+  | { readonly tag: 'rendering'; readonly render: Render };
 
 type Reported =
   | { readonly tag: 'nothing' }
@@ -119,7 +119,7 @@ type Reported =
 type ViewerState = {
   requested: number;
   shown: Screen;
-  flight: Slot;
+  render: Slot;
   reported: Reported;
   hidden: boolean;
 };
@@ -146,8 +146,8 @@ const slotUses = (slot: Slot, pdfPage: PDFPageProxy): boolean => {
   switch (slot.tag) {
     case 'idle':
       return false;
-    case 'flying':
-      return stageUses(slot.flight.stage, pdfPage);
+    case 'rendering':
+      return stageUses(slot.render.stage, pdfPage);
   }
 };
 
@@ -173,22 +173,22 @@ const slotMatches = (slot: Slot, want: RenderKey): boolean => {
   switch (slot.tag) {
     case 'idle':
       return false;
-    case 'flying':
-      return sameKey(slot.flight.key, want);
+    case 'rendering':
+      return sameKey(slot.render.key, want);
   }
 };
 
-type Departure =
+type Stopped =
   | { readonly tag: 'superseded' }
   | { readonly tag: 'hidden' };
 
 type Checkpoint =
   | { readonly tag: 'current' }
-  | Departure;
+  | Stopped;
 
 type Exit =
   | { readonly tag: 'finished' }
-  | Departure;
+  | Stopped;
 
 type Painted =
   | { readonly tag: 'hidden' }
@@ -298,15 +298,15 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   const state: ViewerState = {
     requested: (options.page === undefined ? undefined : integerPage(options.page)) ?? 1,
     shown: blankScreen,
-    flight: idleSlot,
+    render: idleSlot,
     reported: { tag: 'nothing' },
     hidden: false,
   };
   let phase: Phase = { tag: 'loading' };
-  // Every page object a flight fetched and nothing has released yet.
+  // Every page object a render fetched and nothing has released yet.
   const held = new Set<PDFPageProxy>();
   // pdf.js tracks live render tasks per canvas and throws if a second render
-  // claims a canvas the first still holds, so a flight waits for this before
+  // claims a canvas the first still holds, so a render waits for this before
   // painting.
   let canvasFree: Promise<void> = Promise.resolve();
 
@@ -315,7 +315,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // reader visited.
   const sweep = () => {
     held.forEach((pdfPage) => {
-      if (screenUses(state.shown, pdfPage) || slotUses(state.flight, pdfPage)) return;
+      if (screenUses(state.shown, pdfPage) || slotUses(state.render, pdfPage)) return;
       held.delete(pdfPage);
       pdfPage.cleanup();
     });
@@ -335,16 +335,16 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     void settled.then(() => { if (canvasFree === settled) blank(); });
   };
 
-  const flies = (flight: Flight): boolean => state.flight.tag === 'flying' && state.flight.flight === flight;
+  const isRendering = (render: Render): boolean => state.render.tag === 'rendering' && state.render.render === render;
 
-  const cancelFlight = () => {
-    const slot = state.flight;
-    state.flight = idleSlot;
+  const cancelRender = () => {
+    const slot = state.render;
+    state.render = idleSlot;
     switch (slot.tag) {
       case 'idle':
         break;
-      case 'flying': {
-        const stage = slot.flight.stage;
+      case 'rendering': {
+        const stage = slot.render.stage;
         switch (stage.tag) {
           case 'painting':
             stage.task.cancel();
@@ -366,17 +366,17 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     options.onPageChange?.(page);
   };
 
-  const show = (flight: Flight, shown: Shown) => {
-    if (signal.aborted || !flies(flight)) return;
+  const show = (render: Render, shown: Shown) => {
+    if (signal.aborted || !isRendering(render)) return;
     state.shown = { tag: 'showing', shown };
-    state.flight = idleSlot;
+    state.render = idleSlot;
     sweep();
     report(shown.key.page);
   };
 
-  const adopt = (flight: Flight, pdfPage: PDFPageProxy) => {
+  const adopt = (render: Render, pdfPage: PDFPageProxy) => {
     held.add(pdfPage);
-    if (flies(flight)) flight.stage = { tag: 'fetched', pdfPage };
+    if (isRendering(render)) render.stage = { tag: 'fetched', pdfPage };
     sweep();
   };
 
@@ -392,7 +392,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // Everything that leaves the screen showing the old page and starts a render
   // happens in one synchronous step, so the box is measured after it has been
   // reshaped and before anything awaits.
-  const paint = (flight: Flight, pdfPage: PDFPageProxy, natural: PageViewport): Painted => {
+  const paint = (render: Render, pdfPage: PDFPageProxy, natural: PageViewport): Painted => {
     state.shown = blankScreen;
     textLayerDiv.replaceChildren();
     sweep();
@@ -400,7 +400,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     const measured = measure();
     if (measured.tag === 'hidden') return { tag: 'hidden' };
     const box = measured.box;
-    flight.key = { ...flight.key, ...box };
+    render.key = { ...render.key, ...box };
     const bitmap = fittedBitmap(box);
     const viewport = pdfPage.getViewport({ scale: box.width / natural.width });
     canvas.width = bitmap.width;
@@ -410,17 +410,17 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       viewport,
       transform: [bitmap.width / viewport.width, 0, 0, bitmap.height / viewport.height, 0, 0],
     });
-    flight.stage = { tag: 'painting', pdfPage, task };
+    render.stage = { tag: 'painting', pdfPage, task };
     canvasFree = task.promise.then(noop, noop);
     return { tag: 'painting', task };
   };
 
-  const run = async (pdfDocument: PDFDocumentProxy, flight: Flight): Promise<void> => {
-    const isCurrent = () => !signal.aborted && flies(flight);
-    // Every await in a flight resumes through here, so the flight is checked
+  const run = async (pdfDocument: PDFDocumentProxy, render: Render): Promise<void> => {
+    const isCurrent = () => !signal.aborted && isRendering(render);
+    // Every await in a render resumes through here, so the render is checked
     // for currency and layout in the same synchronous step that continues it:
     // a check made in a separate microtask leaves room for a navigation to
-    // cancel the flight and the stale one still to start pdf work. A flight
+    // cancel the render and the stale one still to start pdf work. A render
     // that is superseded or hidden leaves through the funnel below.
     const checkpoint = (): Checkpoint => {
       if (!isCurrent()) return { tag: 'superseded' };
@@ -445,24 +445,24 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     let failed = false;
     try {
       const exit = await resume(
-        pdfDocument.getPage(flight.key.page).then((pdfPage) => {
-          adopt(flight, pdfPage);
+        pdfDocument.getPage(render.key.page).then((pdfPage) => {
+          adopt(render, pdfPage);
           return pdfPage;
         }),
         (pdfPage) => resume(canvasFree, () => {
           const natural = pdfPage.getViewport({ scale: 1 });
-          const painted = paint(flight, pdfPage, natural);
+          const painted = paint(render, pdfPage, natural);
           switch (painted.tag) {
             case 'hidden':
               return painted;
             case 'painting':
               return resume(painted.task.promise, () =>
                 resume(pdfPage.getTextContent(), (textContent) => {
-                  const scale = flight.key.width / natural.width;
+                  const scale = render.key.width / natural.width;
                   textLayerDiv.style.setProperty('--scale-factor', `${scale}`);
                   return resume(scaleTextLayer(textContent, pdfPage, scale), (textLayer) => {
                     textLayerDiv.replaceChildren(textLayer);
-                    show(flight, { key: flight.key, pdfPage });
+                    show(render, { key: render.key, pdfPage });
                     return finished;
                   });
                 }));
@@ -483,8 +483,8 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
       failed = true;
       handleError(containerDiv)(err);
     } finally {
-      const current = flies(flight);
-      if (current) state.flight = idleSlot;
+      const current = isRendering(render);
+      if (current) state.render = idleSlot;
       sweep();
       if (current && !failed) reconcile();
     }
@@ -498,7 +498,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   // frames.
   const reconcile = () => {
     if (signal.aborted || phase.tag === 'loading') return;
-    if (state.flight.tag === 'flying' && state.flight.flight.key.page !== state.requested) cancelFlight();
+    if (state.render.tag === 'rendering' && state.render.render.key.page !== state.requested) cancelRender();
     const measured = measure();
     if (measured.tag === 'hidden') {
       if (!state.hidden) rearm();
@@ -508,11 +508,11 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     state.hidden = false;
     const box = measured.box;
     const want: RenderKey = { ...box, page: state.requested, zoom: currentZoom() };
-    if (screenMatches(state.shown, want) || slotMatches(state.flight, want)) return;
-    cancelFlight();
-    const flight: Flight = { key: want, stage: { tag: 'loading' } };
-    state.flight = { tag: 'flying', flight };
-    void run(phase.pdfDocument, flight);
+    if (screenMatches(state.shown, want) || slotMatches(state.render, want)) return;
+    cancelRender();
+    const render: Render = { key: want, stage: { tag: 'loading' } };
+    state.render = { tag: 'rendering', render };
+    void run(phase.pdfDocument, render);
   };
 
   const request = (page: number) => {
@@ -554,7 +554,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   signal.addEventListener('abort', () => {
     observer.disconnect();
-    cancelFlight();
+    cancelRender();
     state.shown = blankScreen;
     sweep();
     wrapperDiv.remove();

@@ -69,7 +69,7 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
     fc.tuple(level, hops, fc.constantFrom<'hide-first' | 'release-first' | 'goto'>('hide-first', 'release-first', 'goto'))
       .map(([l, n, order]): Action => ({ kind: 'race', level: l, point: p, page, hops: n, order }));
   // A pdf call held at the page the viewer is sent to, some unrelated actions
-  // while the flight waits there, then a release racing a layout change.
+  // while the render waits there, then a release racing a layout change.
   const held = fc.tuple(point, inRange).chain(([p, page]) =>
     fc.tuple(fc.array(action, { maxLength: 3 }), raceAt(p, page), fc.array(action, { maxLength: 3 }))
       .map(([between, r, after]): ReadonlyArray<Action> => {

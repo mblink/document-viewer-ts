@@ -165,7 +165,7 @@ test.describe('pdf viewer', () => {
     }
 
     // Resizes fire outside the render chain, so several scaleTextLayer runs are
-    // in flight at once and the newest must be the one that lands.
+    // in render at once and the newest must be the one that lands.
     await page.setViewportSize({ width: 900, height: 700 });
     await page.setViewportSize({ width: 1100, height: 700 });
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -728,7 +728,7 @@ test.describe('pdf viewer', () => {
         await expectText(page, 'p7', 1);
       });
 
-      test('a render never starts for a flight that was superseded while it waited for the canvas', async ({ page }) => {
+      test('pdf.js never starts painting for a render that was superseded while it waited for the canvas', async ({ page }) => {
         await openVanilla(page, 'p18');
         await expectReported(page, 'p18', [1]);
         await holdAt(page, 'render', 2);
@@ -741,7 +741,7 @@ test.describe('pdf viewer', () => {
         expect(await eventsOf(page, 'render')).toEqual([1, 2]);
 
         // Lands page 4's request between the microtask that sees page 3's
-        // flight still current and the one that resumes it to paint.
+        // render still current and the one that resumes it to paint.
         await page.evaluate(() => {
           window.documentViewerHarness.afterRenderSettles(2, () => { window.probes.p18?.goTo(4); });
         });
