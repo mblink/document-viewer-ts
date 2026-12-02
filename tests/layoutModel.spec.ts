@@ -37,14 +37,23 @@ type Outcome = { readonly violations: ReadonlyArray<string>; readonly errors: Re
 
 const fixture = 'https://raw.githubusercontent.com/mozilla/pdf.js/ba2edeae/web/compressed.tracemonkey-pldi-09.pdf';
 
-const seed = Number(process.env.MODEL_SEED ?? 20260601);
-const seeds = Number(process.env.MODEL_SEEDS ?? 1);
-const runs = Number(process.env.MODEL_RUNS ?? 40);
+const inCi = process.env.CI !== undefined && process.env.CI !== '';
+const sized = (name: string, pinned: number): number => {
+  const raw = process.env[name];
+  if (raw === undefined) return pinned;
+  if (inCi) throw new Error(`${name} resizes the model test and is refused when CI is set`);
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be a positive integer, got "${raw}"`);
+  return n;
+};
+const seed = sized('MODEL_SEED', 20260601);
+const seeds = sized('MODEL_SEEDS', 1);
+const runs = sized('MODEL_RUNS', 40);
 const skipped = (process.env.MODEL_SKIP ?? '').split(',').filter((c) => c !== '');
 const omitted = (process.env.MODEL_OMIT ?? '').split(',').filter((c) => c !== '');
 const checks = allChecks.filter((c) => !skipped.includes(c));
 const withExamples = process.env.MODEL_EXAMPLES !== 'off';
-if (process.env.CI !== undefined && process.env.CI !== '' && (skipped.length > 0 || omitted.length > 0 || !withExamples)) {
+if (inCi && (skipped.length > 0 || omitted.length > 0 || !withExamples)) {
   throw new Error('MODEL_SKIP, MODEL_OMIT and MODEL_EXAMPLES=off narrow the model test and are refused when CI is set');
 }
 
@@ -640,6 +649,7 @@ for (const scale of perDpr) {
     const fixedScenarios = scale === 1 ? exampleScenarios : cappedScenarios;
     test('the fixed scenarios end displaying the requested page', async ({ page }) => {
       test.setTimeout(Math.max(60000, fixedScenarios.length * 12000));
+      if (fixedScenarios.length === 0 && inCi) throw new Error('no fixed scenarios are defined');
       const fixed = await fixtureOnce();
       await openHarness(page, fixed);
       const errors = collectErrors(page);
@@ -673,7 +683,7 @@ for (const scale of perDpr) {
           interruptAfterTimeLimit: 100000,
           markInterruptAsFailure: true,
         });
-        if (ran.count < count) throw new Error(`only ${ran.count} of ${count} sequences ran`);
+        if (ran.count < Math.max(1, count)) throw new Error(`only ${ran.count} of ${count} sequences ran`);
       });
     }
   });
