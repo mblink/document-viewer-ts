@@ -379,27 +379,43 @@ test.describe('pdf viewer', () => {
 
       const start = window.documentViewerHarness.pdfEvents().length;
       renderDocument(workerSrc)(div);
-      await window.wait(3000);
+
+      // The viewer marks the container focusable only once the document has
+      // loaded and its controls are built, so hiding is tested against a
+      // viewer that is ready, not one still fetching.
+      const until = async (done: () => boolean, ms: number): Promise<boolean> => {
+        const deadline = Date.now() + ms;
+        while (!done() && Date.now() < deadline) await window.wait(25);
+        return done();
+      };
+      const loadedWhileHidden = await until(() => div.hasAttribute('tabindex'), 15000);
+      await window.wait(500);
       const whileHidden = div.querySelectorAll('.textLayer span').length;
       const beforeReveal = window.documentViewerHarness.pdfEvents().slice(start);
 
       // A tab, accordion or modal opening fires no window resize event.
       const revealedAt = window.documentViewerHarness.pdfEvents().length;
       host.style.display = 'block';
-      await window.wait(3000);
-      const afterReveal = window.documentViewerHarness.pdfEvents().slice(revealedAt);
+      const paintedAfterReveal = await until(
+        () => window.documentViewerHarness.pdfEvents().slice(revealedAt).some((e) => e.kind === 'painted' && !e.hidden)
+          && div.querySelectorAll('.textLayer span').length > 0,
+        10000,
+      );
+      await window.wait(100);
       const shown = div.querySelector('canvas');
       const layer = div.querySelector('.text-layer > .textLayer');
       return {
+        loadedWhileHidden,
         whileHidden,
         workWhileHidden: beforeReveal.filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length,
-        paintedAfterReveal: afterReveal.some((e) => e.kind === 'painted' && !e.hidden),
+        paintedAfterReveal,
         width: shown instanceof HTMLCanvasElement ? shown.width : -1,
         layerWidth: layer === null ? -1 : Math.round(layer.getBoundingClientRect().width),
         canvasCss: shown === null ? -1 : Math.round(shown.getBoundingClientRect().width),
       };
     }, fixture);
 
+    expect(result.loadedWhileHidden).toBe(true);
     expect(result.whileHidden).toBe(0);
     expect(result.workWhileHidden).toBe(0);
     expect(result.paintedAfterReveal).toBe(true);
