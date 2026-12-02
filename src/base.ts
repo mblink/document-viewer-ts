@@ -36,6 +36,8 @@ type Bitmap = {
   readonly height: number;
 };
 
+const pdfToCssPixels = 96 / 72;
+
 const fittedBitmap = (box: Box): Bitmap => {
   const width = box.width * box.dpr;
   const height = box.height * box.dpr;
@@ -46,7 +48,8 @@ const fittedBitmap = (box: Box): Bitmap => {
 
 const zoomValues = [50, 80, 100, 125, 150, 200, 300, 400];
 const defaultWidth = 80;
-const pdfToCssPixels = 96 / 72;
+const defaultAspect = '612 / 792';
+const defaultPageWidth = '816px';
 
 export type ViewerOptions = {
   readonly page?: number | undefined;
@@ -163,6 +166,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   const canvasContainer = document.createElement('div');
   canvasContainer.className = 'canvas-container';
+  canvasContainer.style.setProperty('--dvts-page-width', defaultPageWidth);
   const controlsDiv = document.createElement('div');
   controlsDiv.className = 'viewer-controls';
   const fullPageNumberDiv = document.createElement('div');
@@ -198,6 +202,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
   const pageContainer = document.createElement('div');
   pageContainer.className = 'page-container';
   pageContainer.style.width = `${defaultWidth}%`;
+  pageContainer.style.setProperty('--dvts-page-aspect', defaultAspect);
 
   const currentZoom = () => parseInt(zoomSelect.value);
 
@@ -297,11 +302,11 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
 
   // The page's own shape sizes the box: the aspect ratio gives it a height
   // from the width the container and zoom give it, and the natural width is
-  // what a content-sized wrapper asks for.
+  // what a content-sized wrapper asks for. Both live on elements the viewer
+  // owns, so nothing the consumer sets on or above its container can reach them.
   const shapeBox = (natural: PageViewport) => {
-    const style = (containerDiv as HTMLElement).style;
-    style.setProperty('--page-aspect', `${natural.width} / ${natural.height}`);
-    style.setProperty('--page-width', `${natural.width * pdfToCssPixels}px`);
+    pageContainer.style.setProperty('--dvts-page-aspect', `${natural.width} / ${natural.height}`);
+    canvasContainer.style.setProperty('--dvts-page-width', `${natural.width * pdfToCssPixels}px`);
   };
 
   // Everything that leaves the screen showing the old page and starts a render
@@ -459,9 +464,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string, options: V
     wrapperDiv.remove();
     containerDiv.classList.remove('document-viewer-ts');
     containerDiv.removeAttribute('tabIndex');
-    ['--scale-factor', '--page-aspect', '--page-width'].forEach((name) => {
-      (containerDiv as HTMLElement).style.removeProperty(name);
-    });
+    (containerDiv as HTMLElement).style.removeProperty('--scale-factor');
     loadingTask.destroy().catch(noop);
   });
 

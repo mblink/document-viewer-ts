@@ -341,7 +341,7 @@ const runScenario = async (arg: {
     width60: '.document-viewer-ts .wrapper { width: 60%; }',
     contentSized: '.document-viewer-ts .wrapper { width: auto; max-width: 420px; margin-inline: auto; }',
     canvasMaxWidth0: '.document-viewer-ts canvas { max-width: 0; }',
-    inheritedProps: '#model-host, #model { --page-aspect: auto; --page-width: 0px; }',
+    inheritedProps: '#model-host, #model { --page-aspect: auto; --page-width: 0px; --dvts-page-aspect: auto; --dvts-page-width: 0px; }',
   };
   const setRule = (rule: Rule, on: boolean) => {
     const existing = document.querySelector(`style[data-model-rule="${rule}"]`);

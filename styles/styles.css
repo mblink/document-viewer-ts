@@ -18,7 +18,7 @@ div.document-viewer-ts.viewer-container {
 /*
  * Layout never depends on a paint. The page box (.page-container) takes its
  * width from the zoom (an inline percentage of .canvas-container) and its height
- * from the page's aspect ratio, which the viewer publishes as --page-aspect.
+ * from the page's aspect ratio, which the viewer publishes as --dvts-page-aspect on the box itself.
  * The canvas and text layer fill the box, so consumer CSS sizes the wrapper or
  * the box and never the bitmap. These defaults have zero specificity so any
  * consumer rule wins.
@@ -29,7 +29,7 @@ div.document-viewer-ts.viewer-container {
 
 /*
  * A wrapper the consumer sizes by its content has the page's natural width
- * (--page-width) as its preferred width, capped by whatever max-width it sets.
+ * (--dvts-page-width, set on .canvas-container) as its preferred width, capped by whatever max-width it sets.
  */
 :where(.document-viewer-ts div.canvas-container)::before {
   content: "";
@@ -37,7 +37,7 @@ div.document-viewer-ts.viewer-container {
   flex: none;
   height: 0;
   max-width: 100%;
-  width: var(--page-width, 816px);
+  width: var(--dvts-page-width, 816px);
 }
 
 
@@ -49,7 +49,7 @@ div.document-viewer-ts.viewer-container {
 }
 
 :where(.document-viewer-ts div.page-container) {
-  aspect-ratio: var(--page-aspect, 612 / 792);
+  aspect-ratio: var(--dvts-page-aspect, 612 / 792);
   flex: none;
 }
 
