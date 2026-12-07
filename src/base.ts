@@ -399,11 +399,33 @@ const renderDocx = (containerDiv: Element, documentUrl: string) => {
   containerDiv.appendChild(microsoftViewer);
 };
 
-const renderTxt = (containerDiv: Element, documentUrl: string) => {
-  const embed = document.createElement('embed');
-  embed.className = 'txt-embed';
-  embed.setAttribute('src', documentUrl);
-  containerDiv.appendChild(embed);
+// Fetched rather than embedded: an `<embed>` is blocked by `object-src 'none'`,
+// and a file served with `Content-Disposition: attachment` downloads instead of
+// displaying in an `<embed>` or `<iframe>`.
+const renderTxt = (containerDiv: Element, documentUrl: string): (() => void) => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const upTo = <A>(p: Promise<A>): Promise<A> => p.then((a) => { signal.throwIfAborted(); return a; });
+  const loadingIndicator = createLoadingIndicator();
+  containerDiv.appendChild(loadingIndicator);
+
+  void (async () => {
+    try {
+      const response = await upTo(fetch(documentUrl, { signal }));
+      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+      const text = await upTo(response.text());
+      const pre = document.createElement('pre');
+      pre.className = 'txt-content';
+      pre.textContent = text;
+      containerDiv.replaceChildren(pre);
+    } catch (err) {
+      if (signal.aborted) return;
+      loadingIndicator.remove();
+      handleError(containerDiv)(err);
+    }
+  })();
+
+  return () => { controller.abort(); };
 };
 
 const renderErrorMessage = (containerDiv: Element) => (errorMessage: string) => {
@@ -441,8 +463,7 @@ const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => 
         renderDocx(containerDiv, documentUrl);
         return noop;
       case 'txt':
-        renderTxt(containerDiv, documentUrl);
-        return noop;
+        return renderTxt(containerDiv, documentUrl);
       default:
         throw new Error('This file type is not supported for viewing in a web browser. Please click the “Download” button to view this document.');
     }
@@ -461,8 +482,9 @@ export const renderDocument = (workerSrc: string) => (containerDiv: Element): ((
     if (teardowns.get(containerDiv) !== teardown) return;
     teardowns.delete(containerDiv);
     destroy();
-    // Only the pdf path owns a destroy; the iframe, embed and error renderers
-    // append straight to the container and would otherwise outlive teardown.
+    // The pdf and txt destroys release their own resources but leave their
+    // nodes; the iframe and error renderers append straight to the container.
+    // All of them would otherwise outlive teardown.
     containerDiv.replaceChildren();
   };
   teardowns.set(containerDiv, teardown);

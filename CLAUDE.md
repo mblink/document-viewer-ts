@@ -58,13 +58,14 @@ The single contract between all layers is a container element carrying `class="v
 |---|---|---|
 | `pdf` | `renderPDF` | pdf.js into a `<canvas>` plus a positioned text layer |
 | `doc(x)`, `ppt(x)`, `xls(x)`, and friends | `renderDocx` | iframe to `view.officeapps.live.com` (external service — the document URL must be publicly reachable) |
-| `txt` | `renderTxt` | `<embed>` |
+| `txt` | `renderTxt` | `fetch()` into a `<pre>` (an `<embed>` is blocked by `object-src 'none'`) — the document URL must be CORS-readable by the page |
 | anything else | `renderErrorMessage` | inline error div |
 
 ### Lifecycle — the part that is easy to get wrong
 
 Every render owns resources that must be released, and several past bugs came from not releasing them:
 
+- `renderTxt` returns a teardown that aborts its `fetch`; a fetch rejected by that abort must not reach `handleError`.
 - `renderPDF` returns a teardown. It aborts the viewer's `AbortController`, which cancels the in-flight `RenderTask`, releases every listener registered with `{ signal }`, removes the wrapper, and destroys the `PDFDocumentLoadingTask` (which also tears down its worker).
 - `renderDocument` keeps a module-level `WeakMap` of container → teardown and calls the previous teardown before re-rendering, because `init()` renders each container twice (immediately and on `load`) and React StrictMode mounts twice.
 - **One canvas, one render at a time.** pdf.js tracks live render tasks per canvas in an internal WeakSet and throws `Cannot use the same canvas during multiple render() operations` if a second render claims a canvas the first still holds. `currentRenderTask` is that single slot; `renderChain` serializes callers; `requestedPage` lets superseded requests drop out instead of queueing a redundant render. `RenderingCancelledException` is the expected outcome of a superseded render and is swallowed; anything else reaches `handleError`.
@@ -81,7 +82,7 @@ Every render owns resources that must be released, and several past bugs came fr
 
 ## CSS coupling
 
-`styles/styles.css` is keyed entirely to class names that `base.ts` assigns at runtime (`wrapper`, `canvas-container`, `page-container`, `text-layer`, `viewer-controls`, `page-number-input`, `zoom-select`, `lds-ring`, `error-message`, `txt-embed`), scoped under `.document-viewer-ts`, plus pdf.js's own `.textLayer` classes. **Renaming a class in `base.ts` requires updating `styles.css` and `tests/pdfViewer.spec.ts`**, which asserts on those same class names. The stylesheet is not built or bundled — it is published verbatim and imported by consumers.
+`styles/styles.css` is keyed entirely to class names that `base.ts` assigns at runtime (`wrapper`, `canvas-container`, `page-container`, `text-layer`, `viewer-controls`, `page-number-input`, `zoom-select`, `lds-ring`, `error-message`, `txt-content`), scoped under `.document-viewer-ts`, plus pdf.js's own `.textLayer` classes. **Renaming a class in `base.ts` requires updating `styles.css` and `tests/pdfViewer.spec.ts`**, which asserts on those same class names. The stylesheet is not built or bundled — it is published verbatim and imported by consumers.
 
 ## Testing setup
 

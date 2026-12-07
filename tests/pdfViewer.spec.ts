@@ -416,3 +416,55 @@ test.describe('pdf viewer', () => {
     expect(notFound).toEqual([]);
   });
 });
+
+test.describe('text viewer', () => {
+  const sampleOpening = 'document-viewer-ts sample text file';
+
+  const renderProbe = (page: Page, url: string, mode: 'keep' | 'teardownAtOnce') =>
+    page.evaluate(([documentUrl, teardownMode]) => {
+      const { renderDocument, workerSrc } = window.documentViewerHarness;
+      const div = document.createElement('div');
+      div.className = 'viewer-container';
+      div.id = 'txt-probe';
+      div.setAttribute('data-document-url', documentUrl);
+      document.body.appendChild(div);
+      const teardown = renderDocument(workerSrc)(div);
+      if (teardownMode === 'teardownAtOnce') teardown();
+    }, [url, mode] as const);
+
+  test('shows the text under object-src none when the file is served as an attachment', async ({ page }) => {
+    // The conditions an issuer site imposes: an `<embed>` is blocked outright,
+    // and an attachment download never displays inline.
+    await page.route('**/viewer.html', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': "object-src 'none'" } });
+    });
+    await page.route('**/sample.txt', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, headers: { ...response.headers(), 'content-disposition': 'attachment; filename="sample.txt"' } });
+    });
+    await page.goto('./viewer.html');
+
+    const doc2 = page.locator('#doc-2');
+    await expect(doc2.locator('pre.txt-content')).toContainText(sampleOpening);
+    await expect(doc2.locator('.error-message')).toHaveCount(0);
+  });
+
+  test('shows the fetch error when the text file cannot be loaded', async ({ page }) => {
+    await page.goto('./viewer.html');
+    await renderProbe(page, './missing.txt', 'keep');
+
+    const probe = page.locator('#txt-probe');
+    await expect(probe.locator('.error-message')).toContainText('There was an error fetching your document');
+    await expect(probe.locator('pre.txt-content')).toHaveCount(0);
+    await expect(probe.locator('.lds-ring')).toHaveCount(0);
+  });
+
+  test('a teardown during the fetch leaves the container empty', async ({ page }) => {
+    await page.goto('./viewer.html');
+    await renderProbe(page, './sample.txt', 'teardownAtOnce');
+    await settle(page);
+
+    await expect(page.locator('#txt-probe')).toBeEmpty();
+  });
+});

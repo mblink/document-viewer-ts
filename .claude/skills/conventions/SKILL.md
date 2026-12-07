@@ -41,7 +41,7 @@ When you change a rule, put the *reason* in the config next to it, not in a comm
 
 Three edges in this repo have no type-level connection. Changing one side silently breaks the others:
 
-1. **`base.ts` class names → `styles/styles.css`.** The stylesheet is keyed entirely to class names assigned at runtime (`wrapper`, `canvas-container`, `page-container`, `text-layer`, `viewer-controls`, `page-number-input`, `zoom-select`, `lds-ring`, `error-message`, `txt-embed`), scoped under `.document-viewer-ts`, plus pdf.js's own `.textLayer`. The stylesheet is published verbatim — never built, never bundled.
+1. **`base.ts` class names → `styles/styles.css`.** The stylesheet is keyed entirely to class names assigned at runtime (`wrapper`, `canvas-container`, `page-container`, `text-layer`, `viewer-controls`, `page-number-input`, `zoom-select`, `lds-ring`, `error-message`, `txt-content`), scoped under `.document-viewer-ts`, plus pdf.js's own `.textLayer`. The stylesheet is published verbatim — never built, never bundled.
 2. **`base.ts` class names → `tests/pdfViewer.spec.ts`.** The specs assert on those same names.
 3. **`base.ts` exports → consumers.** `dist/` is the public API; see `releasing`.
 

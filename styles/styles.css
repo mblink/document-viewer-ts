@@ -119,8 +119,15 @@ div.document-viewer-ts.viewer-container {
   justify-content: center;
 }
 
-.document-viewer-ts embed.txt-embed {
-  height: 65vh;
+.document-viewer-ts pre.txt-content {
+  box-sizing: border-box;
+  font-family: monospace;
+  font-size: 0.875rem;
+  margin: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 1rem;
+  white-space: pre-wrap;
   width: 100%;
 }
 

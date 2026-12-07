@@ -1,0 +1,4 @@
+document-viewer-ts sample text file
+
+This file is served from the example directory so the viewer can fetch it from
+the same origin. Long lines wrap inside the viewer rather than scrolling sideways: Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.

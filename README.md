@@ -55,6 +55,10 @@ const config = {
 
 ```
 
+### Text files
+
+`.txt` documents are fetched with `fetch()` and shown as text, so the page must be allowed to read them: the document URL has to be same-origin or served with CORS headers for your origin, and your Content Security Policy's `connect-src` must allow it.
+
 #### With HTML and Vanilla JS
 
 Call the init script in the root of your JS application using the path to your worker file.
