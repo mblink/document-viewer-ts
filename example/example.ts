@@ -35,7 +35,8 @@ export type PdfHarness = {
   mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
   renderDocument: typeof renderDocument;
   pdfEvents: () => ReadonlyArray<PdfEvent>;
-  untilPdfEvent: (matches: (event: PdfEvent) => boolean, occurrence?: number) => Promise<void>;
+  untilPdfEvent: (matches: (event: PdfEvent) => boolean, description: string, occurrence?: number) => Promise<void>;
+  withEventDeadline: <T>(event: Promise<T>, describe: () => string) => Promise<T>;
   watchPdfEvents: (listener: (event: PdfEvent) => void) => () => void;
   renderDocumentWith: typeof renderDocumentWith;
   workerSrc: string;
@@ -116,23 +117,38 @@ const watchPdfEvents = (listener: (event: PdfEvent) => void): (() => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 };
+const withEventDeadline = async <T>(event: Promise<T>, describe: () => string): Promise<T> => {
+  let timeout: number | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timeout = window.setTimeout(() => { reject(new Error('Timed out after 20 seconds. ' + describe())); }, 20000);
+  });
+  try {
+    return await Promise.race([event, expired]);
+  } finally {
+    window.clearTimeout(timeout);
+  }
+};
+
 // Include events recorded before the waiter was installed. A repeated event
 // must reach the requested occurrence, for example after a same-page redraw.
-const untilPdfEvent = (matches: (event: PdfEvent) => boolean, occurrence = 1): Promise<void> =>
-  new Promise((resolve) => {
-    let remaining = occurrence - events.filter(matches).length;
-    if (remaining <= 0) {
-      resolve();
-      return;
-    }
-    const stop = watchPdfEvents((event) => {
+const untilPdfEvent = async (matches: (event: PdfEvent) => boolean, description: string, occurrence = 1): Promise<void> => {
+  let remaining = occurrence - events.filter(matches).length;
+  if (remaining <= 0) return;
+  let stop = noop;
+  const reached = new Promise<void>((resolve) => {
+    stop = watchPdfEvents((event) => {
       if (!matches(event)) return;
       remaining -= 1;
-      if (remaining !== 0) return;
-      stop();
-      resolve();
+      if (remaining === 0) resolve();
     });
   });
+  try {
+    await withEventDeadline(reached, () =>
+      'Expected ' + occurrence + ' occurrence(s) of ' + description + '. Observed PDF events: ' + JSON.stringify(events));
+  } finally {
+    stop();
+  }
+};
 
 const destroys = new Set<(done: Promise<void>) => void>();
 
@@ -149,7 +165,8 @@ const afterPdfTeardown = async <T>(action: () => T): Promise<T> => {
     destroys.delete(add);
   }
   if (pending.length === 0) throw new Error('Viewer teardown did not destroy its PDF loading task');
-  await Promise.all(pending);
+  await withEventDeadline(Promise.all(pending), () =>
+    'Expected ' + pending.length + ' PDF loading task(s) to settle after destruction. Observed PDF events: ' + JSON.stringify(events));
   return result;
 };
 
@@ -316,6 +333,7 @@ const pdfHarness: PdfHarness = {
   renderDocument,
   renderDocumentWith,
   workerSrc,
+  withEventDeadline,
 };
 
 window.documentViewerHarness = { ...pdfHarness, runScenario: runScenario(pdfHarness) };

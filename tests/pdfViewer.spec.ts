@@ -21,7 +21,7 @@ declare global {
     mappedTeardowns: Array<() => void>;
     releases: Record<string, () => void>;
     notify: (key: string) => void;
-    until: (key: string, ready: () => boolean) => Promise<void>;
+    until: (key: string, ready: () => boolean, describe: () => string) => Promise<void>;
   }
 }
 
@@ -35,18 +35,23 @@ const sameCanvasError = /Cannot use the same canvas during multiple render/i;
 const afterTask = (page: Page) => page.evaluate(() => window.documentViewerHarness.nextTask());
 
 const expectEvent = (page: Page, kind: EventKind, n: number, occurrence = 1) =>
-  page.evaluate((target) =>
-    window.documentViewerHarness.untilPdfEvent((event) => event.kind === target.kind && event.page === target.n, target.occurrence),
-  { kind, n, occurrence });
+  page.evaluate((target) => window.documentViewerHarness.untilPdfEvent(
+    (event) => event.kind === target.kind && event.page === target.n,
+    target.kind + ' for page ' + target.n,
+    target.occurrence,
+  ), { kind, n, occurrence });
 
 const eventsOf = (page: Page, kind: EventKind) =>
   page.evaluate((k) => window.documentViewerHarness.pdfEvents().filter((e) => e.kind === k).map((e) => e.page), kind);
 
 const releaseSettlingRender = (page: Page, n: number, key: string) =>
-  page.evaluate((held) => new Promise<void>((resolve) => {
-    window.documentViewerHarness.afterRenderSettles(held.n, resolve);
-    window.releases[held.key]?.();
-  }), { n, key });
+  page.evaluate((held) => {
+    const harness = window.documentViewerHarness;
+    return harness.withEventDeadline(new Promise<void>((resolve) => {
+      harness.afterRenderSettles(held.n, resolve);
+      window.releases[held.key]?.();
+    }), () => 'Expected the held render for page ' + held.n + ' to settle. Observed PDF events: ' + JSON.stringify(harness.pdfEvents()));
+  }, { n, key });
 
 const openHarness = async (page: Page) => {
   await page.goto('./harness.html');
@@ -102,18 +107,19 @@ test.describe('pdf viewer', () => {
     // These specs wait on renders that report completion only as DOM changes,
     // so the wait belongs in the page rather than inline at seven call sites.
     await page.addInitScript(() => {
-      window.whenMutated = (target, options, ready) => new Promise((resolve) => {
-        if (ready()) {
-          resolve();
-          return;
-        }
-        const observer = new MutationObserver(() => {
-          if (!ready()) return;
-          observer.disconnect();
-          resolve();
-        });
+      window.whenMutated = async (target, options, ready) => {
+        if (ready()) return;
+        let resolveMutation: () => void = () => undefined;
+        const changed = new Promise<void>((resolve) => { resolveMutation = resolve; });
+        const observer = new MutationObserver(() => { if (ready()) resolveMutation(); });
         observer.observe(target, options);
-      });
+        try {
+          await window.documentViewerHarness.withEventDeadline(changed, () =>
+            'Expected a matching DOM mutation. Observed: ' + target.outerHTML.slice(0, 500));
+        } finally {
+          observer.disconnect();
+        }
+      };
       window.probes = {};
       window.mounts = {};
       window.logs = {};
@@ -122,12 +128,22 @@ test.describe('pdf viewer', () => {
       // A report callback calls notify(key); until(key, ready) resolves on the
       // first notification (or at once) where ready() holds. Tests await this
       // instead of polling, so they wait on the event itself.
-      const waiters: Record<string, Array<() => void>> = {};
-      window.notify = (key) => { (waiters[key] ?? []).splice(0).forEach((check) => { check(); }); };
-      window.until = (key, ready) => new Promise((resolve) => {
-        const check = () => { if (ready()) resolve(); else (waiters[key] ??= []).push(check); };
-        check();
-      });
+      const waiters: Record<string, Set<() => void>> = {};
+      window.notify = (key) => { waiters[key]?.forEach((check) => { check(); }); };
+      window.until = async (key, ready, describe) => {
+        if (ready()) return;
+        const pending = waiters[key] ??= new Set();
+        let check: () => void = () => undefined;
+        const reached = new Promise<void>((resolve) => {
+          check = () => { if (ready()) resolve(); };
+          pending.add(check);
+        });
+        try {
+          await window.documentViewerHarness.withEventDeadline(reached, describe);
+        } finally {
+          pending.delete(check);
+        }
+      };
     });
     // Go to the starting url before each test.
     await page.goto('./viewer.html');
@@ -606,10 +622,14 @@ test.describe('pdf viewer', () => {
       page.evaluate((probeId) => window.probes[probeId]?.reported.slice() ?? [], id);
 
     // Waits for onPageChange to have fired pages.length times, then checks the
-    // whole sequence; the test timeout bounds a report that never comes.
+    // whole sequence, with the current reports available if one is missing.
     const expectReported = async (page: Page, id: string, pages: number[]) => {
-      await page.evaluate(({ id: probeId, n }) =>
-        window.until(`probe:${probeId}`, () => (window.probes[probeId]?.reported.length ?? 0) >= n), { id, n: pages.length });
+      await page.evaluate(({ id: probeId, expected }) => {
+        const probe = window.probes[probeId];
+        if (probe === undefined) throw new Error('Missing viewer probe ' + probeId + '. Expected reports ' + JSON.stringify(expected));
+        return window.until('probe:' + probeId, () => probe.reported.length >= expected.length, () =>
+          'Expected reports ' + JSON.stringify(expected) + ' for ' + probeId + '. Observed ' + JSON.stringify(probe.reported));
+      }, { id, expected: pages });
       expect(await reportedOf(page, id)).toEqual(pages);
     };
 
@@ -619,8 +639,13 @@ test.describe('pdf viewer', () => {
     // A redraw of the same page reports nothing, so a test waits for the text
     // layer it inserts: count the layers before triggering it, then await one more.
     const untilNewLayer = (page: Page, id: string, before: number) =>
-      page.evaluate(({ id: probeId, n }) =>
-        window.until(`layers:${probeId}`, () => (window.probes[probeId]?.layers.length ?? 0) > n), { id, n: before });
+      page.evaluate(({ id: probeId, n }) => {
+        const probe = window.probes[probeId];
+        if (probe === undefined) throw new Error('Missing viewer probe ' + probeId + '. Expected a new layer after ' + n);
+        return window.until('layers:' + probeId, () => probe.layers.length > n, () =>
+          'Expected a new layer on ' + probeId + ' after ' + n + '. Observed ' + probe.layers.length +
+          ' layers with text starting ' + JSON.stringify(probe.layers.map((text) => text.slice(0, 120))));
+      }, { id, n: before });
 
     // The viewer swaps in a fully rendered text layer in one replaceChildren,
     // so after the event that displayed a page its text is already complete.
@@ -646,17 +671,21 @@ test.describe('pdf viewer', () => {
         const { mountViewer, workerSrc } = window.documentViewerHarness;
         const host = document.createElement('div');
         document.body.appendChild(host);
-        const toProps = (p: ReactProps) => ({
-          documentId: mountId,
-          documentUrl: fixtureUrl,
-          workerSrc,
-          page: p.page,
-          onPageChange: (n: number) => {
-            (window.logs[p.log] ??= []).push(n);
-            (window.snaps[p.log] ??= []).push(document.getElementById(mountId)?.querySelector('.text-layer')?.textContent ?? '');
-            window.notify(`log:${p.log}`);
-          },
-        });
+        const toProps = (p: ReactProps) => {
+          const reports = window.logs[p.log] ??= [];
+          const snapshots = window.snaps[p.log] ??= [];
+          return {
+            documentId: mountId,
+            documentUrl: fixtureUrl,
+            workerSrc,
+            page: p.page,
+            onPageChange: (n: number) => {
+              reports.push(n);
+              snapshots.push(document.getElementById(mountId)?.querySelector('.text-layer')?.textContent ?? '');
+              window.notify('log:' + p.log);
+            },
+          };
+        };
         const mounted = mountViewer(host, toProps(first));
         window.mounts[mountId] = {
           update: (p) => { mounted.update(toProps(p)); },
@@ -679,8 +708,12 @@ test.describe('pdf viewer', () => {
       page.evaluate((name) => (window.logs[name] ?? []).slice(), log);
 
     const expectLog = async (page: Page, log: string, pages: number[]) => {
-      await page.evaluate(({ name, n }) =>
-        window.until(`log:${name}`, () => (window.logs[name]?.length ?? 0) >= n), { name: log, n: pages.length });
+      await page.evaluate(({ name, expected }) => {
+        const reports = window.logs[name];
+        if (reports === undefined) throw new Error('Missing React report log ' + name + '. Expected ' + JSON.stringify(expected));
+        return window.until('log:' + name, () => reports.length >= expected.length, () =>
+          'Expected React reports ' + JSON.stringify(expected) + ' in ' + name + '. Observed ' + JSON.stringify(reports));
+      }, { name: log, expected: pages });
       expect(await logOf(page, log)).toEqual(pages);
     };
 
@@ -916,7 +949,7 @@ test.describe('pdf viewer', () => {
           if (!host) return false;
           host.style.display = 'none';
           window.releases['getTextContent:2']?.();
-          await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2);
+          await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2, 'gotText for page 2');
           const canvas = host.querySelector('canvas')!;
           await window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () => canvas.width === 0);
           const received = getComputedStyle(host).display === 'none';
@@ -954,7 +987,7 @@ test.describe('pdf viewer', () => {
           if (!host) return;
           host.style.display = 'none';
           window.releases['getTextContent:2']?.();
-          await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2, 2);
+          await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2, 'gotText for page 2', 2);
           const canvas = host.querySelector('canvas')!;
           await window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () => canvas.width === 0);
           host.style.display = 'block';
