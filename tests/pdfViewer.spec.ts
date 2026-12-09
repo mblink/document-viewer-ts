@@ -1066,8 +1066,13 @@ test.describe('pdf viewer', () => {
 
         const beforeZoom = await layerCount(page, 'p11');
         await page.locator('#p11 .zoom-select').selectOption('100');
-        // The layer goes in after the paint, so once it is there the paint has happened.
         await untilNewLayer(page, 'p11', beforeZoom);
+        // Give the zoom's layout changes a resize delivery. Check requests
+        // and render starts too, so a second paint still in flight fails.
+        await nextFrames(page);
+        await afterTask(page);
+        expect(await eventsOf(page, 'getPage')).toEqual([1, 3, 3]);
+        expect(await eventsOf(page, 'render')).toEqual([1, 3, 3]);
         expect((await eventsOf(page, 'painted')).filter((n) => n === 3)).toHaveLength(2);
         expect(await eventsOf(page, 'painted')).toHaveLength(3);
         await expectText(page, 'p11', 3);
