@@ -416,12 +416,13 @@ test.describe('pdf viewer', () => {
       const { afterPdfTeardown, renderDocument, workerSrc } = window.documentViewerHarness;
       const div = document.getElementById('probe-4')!;
       const teardownA = window.mappedTeardowns[0];
+      if (teardownA === undefined) throw new Error('Missing teardown for the original viewer');
       await afterPdfTeardown(() => renderDocument(workerSrc)(div));
       await window.whenMutated(div, { childList: true, subtree: true }, () => div.querySelector('.textLayer') !== null);
       const live = div.querySelectorAll('canvas').length;
 
       // A holds a teardown for a render that no longer owns the container.
-      teardownA?.();
+      teardownA();
       await window.documentViewerHarness.nextTask();
       return { live, afterStale: div.querySelectorAll('canvas').length };
     });
