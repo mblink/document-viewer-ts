@@ -20,6 +20,8 @@ declare global {
     snaps: Record<string, string[]>;
     mappedTeardowns: Array<() => void>;
     releases: Record<string, () => void>;
+    notify: (key: string) => void;
+    until: (key: string, ready: () => boolean) => Promise<void>;
   }
 }
 
@@ -54,6 +56,15 @@ test.describe('pdf viewer', () => {
       window.logs = {};
       window.snaps = {};
       window.releases = {};
+      // A report callback calls notify(key); until(key, ready) resolves on the
+      // first notification (or at once) where ready() holds. Tests await this
+      // instead of polling, so they wait on the event itself.
+      const waiters: Record<string, Array<() => void>> = {};
+      window.notify = (key) => { (waiters[key] ?? []).splice(0).forEach((check) => { check(); }); };
+      window.until = (key, ready) => new Promise((resolve) => {
+        const check = () => { if (ready()) resolve(); else (waiters[key] ??= []).push(check); };
+        check();
+      });
     });
     // Go to the starting url before each test.
     await page.goto('./viewer.html');
@@ -465,14 +476,19 @@ test.describe('pdf viewer', () => {
         const host = document.createElement('div');
         host.style.display = o.hidden === true ? 'none' : 'block';
         host.appendChild(div);
-        document.body.appendChild(host);
+        // Prepended so the example's own viewers, which may still be laying
+        // out, sit below the probe and cannot move it under a click.
+        document.body.prepend(host);
         const reported: number[] = [];
         const snapshots: string[] = [];
         const layers: string[] = [];
         new MutationObserver((records) => {
           records.forEach((r) => {
             r.addedNodes.forEach((n) => {
-              if (n instanceof Element && n.classList.contains('textLayer')) layers.push(n.textContent);
+              if (n instanceof Element && n.classList.contains('textLayer')) {
+                layers.push(n.textContent);
+                window.notify(`layers:${probeId}`);
+              }
             });
           });
         }).observe(div, { childList: true, subtree: true });
@@ -481,6 +497,7 @@ test.describe('pdf viewer', () => {
           onPageChange: (p) => {
             reported.push(p);
             snapshots.push(div.querySelector('.text-layer')?.textContent ?? '');
+            window.notify(`probe:${probeId}`);
           },
         })(div);
         const goTo = goToPage(div);
@@ -496,14 +513,29 @@ test.describe('pdf viewer', () => {
     const reportedOf = (page: Page, id: string) =>
       page.evaluate((probeId) => window.probes[probeId]?.reported.slice() ?? [], id);
 
-    const expectReported = (page: Page, id: string, pages: number[]) =>
-      expect.poll(() => reportedOf(page, id), within).toEqual(pages);
+    // Waits for onPageChange to have fired pages.length times, then checks the
+    // whole sequence; the test timeout bounds a report that never comes.
+    const expectReported = async (page: Page, id: string, pages: number[]) => {
+      await page.evaluate(({ id: probeId, n }) =>
+        window.until(`probe:${probeId}`, () => (window.probes[probeId]?.reported.length ?? 0) >= n), { id, n: pages.length });
+      expect(await reportedOf(page, id)).toEqual(pages);
+    };
 
+    const layerCount = (page: Page, id: string) =>
+      page.evaluate((probeId) => window.probes[probeId]?.layers.length ?? 0, id);
+
+    // A redraw of the same page reports nothing, so a test waits for the text
+    // layer it inserts: count the layers before triggering it, then await one more.
+    const untilNewLayer = (page: Page, id: string, before: number) =>
+      page.evaluate(({ id: probeId, n }) =>
+        window.until(`layers:${probeId}`, () => (window.probes[probeId]?.layers.length ?? 0) > n), { id, n: before });
+
+    // The viewer swaps in a fully rendered text layer in one replaceChildren,
+    // so after the event that displayed a page its text is already complete.
     const expectText = async (page: Page, id: string, n: number) => {
       const expected = await expectedText(n);
       expect(expected.length).toBeGreaterThan(0);
-      await expect.poll(async () => squash((await page.locator(`#${id} .text-layer`).textContent()) ?? ''), within)
-        .toBe(expected);
+      expect(squash((await page.locator(`#${id} .text-layer`).textContent()) ?? '')).toBe(expected);
     };
 
     // The text the viewer held at the instant each report was made.
@@ -530,6 +562,7 @@ test.describe('pdf viewer', () => {
           onPageChange: (n: number) => {
             (window.logs[p.log] ??= []).push(n);
             (window.snaps[p.log] ??= []).push(document.getElementById(mountId)?.querySelector('.text-layer')?.textContent ?? '');
+            window.notify(`log:${p.log}`);
           },
         });
         const mounted = mountViewer(host, toProps(first));
@@ -553,8 +586,11 @@ test.describe('pdf viewer', () => {
     const logOf = (page: Page, log: string) =>
       page.evaluate((name) => (window.logs[name] ?? []).slice(), log);
 
-    const expectLog = (page: Page, log: string, pages: number[]) =>
-      expect.poll(() => logOf(page, log), within).toEqual(pages);
+    const expectLog = async (page: Page, log: string, pages: number[]) => {
+      await page.evaluate(({ name, n }) =>
+        window.until(`log:${name}`, () => (window.logs[name]?.length ?? 0) >= n), { name: log, n: pages.length });
+      expect(await logOf(page, log)).toEqual(pages);
+    };
 
     test('the fixture pages have distinct text', async () => {
       const texts = await Promise.all([1, 2, 3, 4, 5, 6, 7].map(expectedText));
@@ -581,8 +617,10 @@ test.describe('pdf viewer', () => {
 
       const layer = page.locator('#p2 .text-layer > .textLayer');
       await layer.evaluate((el) => { el.setAttribute('data-stale', ''); });
+      const beforeZoom = await layerCount(page, 'p2');
       await page.locator('#p2 .zoom-select').selectOption('100');
-      await expect(page.locator('#p2 .text-layer > .textLayer[data-stale]')).toHaveCount(0, within);
+      await untilNewLayer(page, 'p2', beforeZoom);
+      await expect(page.locator('#p2 .text-layer > .textLayer[data-stale]')).toHaveCount(0);
       await expectText(page, 'p2', 3);
 
       await jump(page, 'p2', 5);
@@ -899,9 +937,12 @@ test.describe('pdf viewer', () => {
         await expectText(page, 'p11', 3);
         expect(await eventsOf(page, 'cleanup')).toEqual([1]);
 
+        const beforeZoom = await layerCount(page, 'p11');
         await page.locator('#p11 .zoom-select').selectOption('100');
-        await expectEvent(page, 'painted', 3);
-        await expect.poll(async () => (await eventsOf(page, 'painted')).length, within).toBe(3);
+        // The layer goes in after the paint, so once it is there the paint has happened.
+        await untilNewLayer(page, 'p11', beforeZoom);
+        expect((await eventsOf(page, 'painted')).filter((n) => n === 3)).toHaveLength(2);
+        expect(await eventsOf(page, 'painted')).toHaveLength(3);
         await expectText(page, 'p11', 3);
         expect(await eventsOf(page, 'cleanup')).toEqual([1]);
       });
