@@ -1,8 +1,11 @@
-
+import { type ViewerOptions, goToPage, init, renderDocument, renderDocumentWith } from './base.js';
 import { Viewer } from './Viewer.js';
-import { init } from './base.js';
 
 export {
+  goToPage,
   init,
+  renderDocument,
+  renderDocumentWith,
   Viewer
 };
+export type { ViewerOptions };

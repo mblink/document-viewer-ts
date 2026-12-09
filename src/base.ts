@@ -26,64 +26,193 @@ const isCancelled = (err: unknown): boolean =>
   (typeof err === 'object' && err !== null && (err as { name?: string }).name === 'RenderingCancelledException');
 
 // pdf.js's own ceilings (AppOptions maxCanvasPixels / maxCanvasDim). Past
-// either one the browser hands back a blank canvas with no error, so a zoom
-// that would exceed them is rendered at the largest scale that fits.
+// either one the browser hands back a blank canvas with no error, so a page
+// whose box needs more is rendered at the largest bitmap that fits.
 const maxCanvasPixels = 2 ** 25;
 const maxCanvasDim = 32767;
 
-const fittedScale = (pdfPage: PDFPageProxy, scale: number): number => {
-  const { width, height } = pdfPage.getViewport({ scale });
-  const byArea = Math.sqrt(maxCanvasPixels / (width * height));
-  const bySide = Math.min(maxCanvasDim / width, maxCanvasDim / height);
-  return scale * Math.min(1, byArea, bySide);
+type Bitmap = {
+  readonly width: number;
+  readonly height: number;
+};
+
+const pdfToCssPixels = 96 / 72;
+
+// The bitmap is never sampled coarser than 2.5 times pdf.js's CSS-pixel scale,
+// so pinch-zoom and print stay sharp on a 1x display.
+const minBitmapScale = 2.5 * pdfToCssPixels;
+
+const fittedBitmap = (box: Box): Bitmap => {
+  const bitmapScale = Math.max(box.dpr, minBitmapScale);
+  const width = box.width * bitmapScale;
+  const height = box.height * bitmapScale;
+  const fit = Math.min(1, Math.sqrt(maxCanvasPixels / (width * height)), maxCanvasDim / width, maxCanvasDim / height);
+  const round = fit === 1 ? Math.round : Math.floor;
+  return { width: Math.max(1, round(width * fit)), height: Math.max(1, round(height * fit)) };
 };
 
 const zoomValues = [50, 80, 100, 125, 150, 200, 300, 400];
 const defaultWidth = 80;
+const defaultAspect = '612 / 792';
+const defaultPageWidth = '816px';
 
-const PDFtoCSSConvert = 96 / 72;
-const defaultPageWidth = 700;
-
-type CurrentPage = {
-  textContent: TextContent;
-  pdfPage: PDFPageProxy;
-  viewport: PageViewport;
-  originalPageWidth: number;
-  renderScale: number;
+export type ViewerOptions = {
+  readonly page?: number | undefined;
+  readonly onPageChange?: ((page: number) => void) | undefined;
 };
 
-type LayerSlot = { current: TextLayer | null };
+const integerPage = (page: number): number | undefined => Number.isInteger(page) ? page : undefined;
 
+const clampPage = (numPages: number) => (page: number): number => Math.max(1, Math.min(page, numPages));
+
+const pageJumps = new WeakMap<Element, (page: number) => void>();
+
+export const goToPage = (containerDiv: Element) => (page: number): void => {
+  pageJumps.get(containerDiv)?.(page);
+};
+
+type Box = {
+  readonly width: number;
+  readonly height: number;
+  readonly dpr: number;
+};
+
+type Measure =
+  | { readonly tag: 'hidden' }
+  | { readonly tag: 'laidOut'; readonly box: Box };
+
+type RenderKey = Box & {
+  readonly page: number;
+  readonly zoom: number;
+};
+
+const sameKey = (a: RenderKey, b: RenderKey): boolean =>
+  a.page === b.page && a.zoom === b.zoom && a.width === b.width && a.height === b.height && a.dpr === b.dpr;
+
+type Stage =
+  | { readonly tag: 'loading' }
+  | { readonly tag: 'fetched'; readonly pdfPage: PDFPageProxy }
+  | { readonly tag: 'painting'; readonly pdfPage: PDFPageProxy; readonly task: RenderTask };
+
+type Render = {
+  key: RenderKey;
+  stage: Stage;
+};
+
+type Shown = {
+  readonly key: RenderKey;
+  readonly pdfPage: PDFPageProxy;
+};
+
+type Screen =
+  | { readonly tag: 'blank' }
+  | { readonly tag: 'showing'; readonly shown: Shown };
+
+type Slot =
+  | { readonly tag: 'idle' }
+  | { readonly tag: 'rendering'; readonly render: Render };
+
+type Reported =
+  | { readonly tag: 'nothing' }
+  | { readonly tag: 'page'; readonly page: number };
+
+type ViewerState = {
+  requested: number;
+  shown: Screen;
+  render: Slot;
+  reported: Reported;
+  hidden: boolean;
+};
+
+const blankScreen: Screen = { tag: 'blank' };
+
+const idleSlot: Slot = { tag: 'idle' };
+
+type Phase =
+  | { readonly tag: 'loading' }
+  | { readonly tag: 'ready'; readonly pdfDocument: PDFDocumentProxy };
+
+const stageUses = (stage: Stage, pdfPage: PDFPageProxy): boolean => {
+  switch (stage.tag) {
+    case 'loading':
+      return false;
+    case 'fetched':
+    case 'painting':
+      return stage.pdfPage === pdfPage;
+  }
+};
+
+const slotUses = (slot: Slot, pdfPage: PDFPageProxy): boolean => {
+  switch (slot.tag) {
+    case 'idle':
+      return false;
+    case 'rendering':
+      return stageUses(slot.render.stage, pdfPage);
+  }
+};
+
+const screenUses = (screen: Screen, pdfPage: PDFPageProxy): boolean => {
+  switch (screen.tag) {
+    case 'blank':
+      return false;
+    case 'showing':
+      return screen.shown.pdfPage === pdfPage;
+  }
+};
+
+const screenMatches = (screen: Screen, want: RenderKey): boolean => {
+  switch (screen.tag) {
+    case 'blank':
+      return false;
+    case 'showing':
+      return sameKey(screen.shown.key, want);
+  }
+};
+
+const slotMatches = (slot: Slot, want: RenderKey): boolean => {
+  switch (slot.tag) {
+    case 'idle':
+      return false;
+    case 'rendering':
+      return sameKey(slot.render.key, want);
+  }
+};
+
+type Stopped =
+  | { readonly tag: 'superseded' }
+  | { readonly tag: 'hidden' };
+
+type Checkpoint =
+  | { readonly tag: 'current' }
+  | Stopped;
+
+type Exit =
+  | { readonly tag: 'finished' }
+  | Stopped;
+
+type Painted =
+  | { readonly tag: 'hidden' }
+  | { readonly tag: 'painting'; readonly task: RenderTask };
+
+const finished: Exit = { tag: 'finished' };
+
+// A text layer is never cancelled: pdf.js nulls its reader on cancel and then
+// reads it again from the pending chunk, an uncaught TypeError. A superseded
+// layer finishes into its detached fragment, which resume() then discards.
 const scaleTextLayer = async (
-  textLayerDiv: HTMLDivElement,
   textContent: TextContent,
   pdfPage: PDFPageProxy,
-  canvas: HTMLCanvasElement,
-  viewport: PageViewport,
-  renderScale: number,
-  slot: LayerSlot,
-  isStillCurrent: () => boolean,
-) => {
+  scale: number,
+): Promise<HTMLDivElement> => {
   const textLayerFragment = document.createElement('div');
   textLayerFragment.className = 'textLayer';
-  // renderScale is the scale the viewport was actually built at, so this
-  // reduces to cssWidth / rawPageWidth even when fittedScale clamped it.
-  const scale = renderScale * (canvas.offsetWidth / viewport.width);
-  const vs = pdfPage.getViewport({ scale });
   const layer = new TextLayer({
     textContentSource: textContent,
     container: textLayerFragment,
-    viewport: vs,
+    viewport: pdfPage.getViewport({ scale }),
   });
-  // A superseded run streams every item on the page before the generation
-  // check can discard it; cancelling stops that work instead of wasting it.
-  slot.current?.cancel();
-  slot.current = layer;
   await layer.render();
-  // A superseded run must not touch the DOM: two concurrent runs that both
-  // cleared and refilled the layer are what garbled it on resize.
-  if (!isStillCurrent()) return;
-  textLayerDiv.replaceChildren(textLayerFragment);
+  return textLayerFragment;
 };
 
 const createLoadingIndicator = () => {
@@ -96,7 +225,7 @@ const createLoadingIndicator = () => {
   return container;
 };
 
-export const renderPDF = (containerDiv: Element, documentUrl: string): (() => void) => {
+export const renderPDF = (containerDiv: Element, documentUrl: string, options: ViewerOptions = {}): (() => void) => {
   const wrapperDiv = document.createElement('div');
   wrapperDiv.className = 'wrapper';
   containerDiv.appendChild(wrapperDiv);
@@ -106,6 +235,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
 
   const canvasContainer = document.createElement('div');
   canvasContainer.className = 'canvas-container';
+  canvasContainer.style.setProperty('--dvts-page-width', defaultPageWidth);
   const controlsDiv = document.createElement('div');
   controlsDiv.className = 'viewer-controls';
   const fullPageNumberDiv = document.createElement('div');
@@ -136,20 +266,25 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
   });
   zoomSelect.value = `${defaultWidth}`;
 
-  const getZoomVal = (originalPageWidth: number) => {
-    const pageWidth = (containerDiv as HTMLElement).clientWidth * (parseInt(zoomSelect.value) / 100);
-    const scaledBy = pageWidth / originalPageWidth;
-    const scaleVal = scaledBy * 2.5 * PDFtoCSSConvert;
-    return scaleVal;
-  };
-
   const canvas = document.createElement('canvas');
   const textLayerDiv = document.createElement('div');
+  const pageContainer = document.createElement('div');
+  pageContainer.className = 'page-container';
+  pageContainer.style.width = `${defaultWidth}%`;
+  pageContainer.style.setProperty('--dvts-page-aspect', defaultAspect);
 
-  // pdf.js tracks live render tasks per canvas in an internal WeakSet and throws
-  // if a second render starts while the first still holds it. `currentRenderTask`
-  // is that single slot, `renderChain` serializes callers, and `requestedPage`
-  // lets superseded requests drop out instead of queueing a redundant render.
+  const currentZoom = () => parseInt(zoomSelect.value);
+
+  // The page box is laid out by CSS alone, from the container's width, the zoom
+  // and the page's aspect ratio, so measuring it never depends on a paint. A
+  // box with no area, in either dimension, is a hidden viewer: this is the one
+  // place that says so.
+  const measure = (): Measure => {
+    const width = pageContainer.offsetWidth;
+    const height = pageContainer.offsetHeight;
+    return width === 0 || height === 0 ? { tag: 'hidden' } : { tag: 'laidOut', box: { width, height, dpr: window.devicePixelRatio } };
+  };
+
   const controller = new AbortController();
   const { signal } = controller;
   // JavaScript has no cancellable await, so resumption has to be made
@@ -159,86 +294,278 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
   // pdf.js rejects in-flight work with a plain Error when the loading task is
   // destroyed, so a cancelled render is not identifiable from the error alone.
   const ignorable = (err: unknown): boolean => signal.aborted || isCancelled(err);
-  let currentRenderTask: RenderTask | null = null;
-  let renderChain: Promise<void> = Promise.resolve();
-  let requestedPage = 1;
-  let currentPage: CurrentPage | null = null;
-  let textLayerGeneration = 0;
-  const layerSlot: LayerSlot = { current: null };
 
-  const refreshTextLayer = (page: CurrentPage) => {
-    // pdf.js sizes the layer as --total-scale-factor * the raw page width, so
-    // this must come from the laid-out canvas: deriving it from the container
-    // overshoots wherever .wrapper reserves a classic scrollbar.
-    // A container that is not laid out gives a zero-width canvas, and the
-    // text-layer scale below divides by it.
-    if (canvas.offsetWidth === 0 || page.viewport.width === 0) return Promise.resolve();
-    (containerDiv as HTMLElement).style
-      .setProperty('--scale-factor', `${canvas.offsetWidth / page.originalPageWidth}`);
-    textLayerGeneration += 1;
-    const generation = textLayerGeneration;
-    return scaleTextLayer(
-      textLayerDiv,
-      page.textContent,
-      page.pdfPage,
-      canvas,
-      page.viewport,
-      page.renderScale,
-      layerSlot,
-      () => !signal.aborted && generation === textLayerGeneration,
-    );
+  const state: ViewerState = {
+    requested: (options.page === undefined ? undefined : integerPage(options.page)) ?? 1,
+    shown: blankScreen,
+    render: idleSlot,
+    reported: { tag: 'nothing' },
+    hidden: false,
   };
+  let phase: Phase = { tag: 'loading' };
+  // Every page object a render fetched and nothing has released yet.
+  const held = new Set<PDFPageProxy>();
+  // pdf.js tracks live render tasks per canvas and throws if a second render
+  // claims a canvas the first still holds, so a render waits for this before
+  // painting.
+  let canvasFree: Promise<void> = Promise.resolve();
 
-  // One observer over a mutable current-page slot. Registering per page view
-  // meant N pages produced N concurrent handlers on a single resize, and a
-  // window listener misses the container being resized by anything other than
-  // the viewport — a tab, accordion or modal revealing it, most importantly,
-  // which is what left a hidden container stuck at a 0x0 canvas.
-  let lastWidth = 0;
-  let resizeFrame = 0;
-  let rerenderQueued = false;
-  let rerender: (() => void) | null = null;
-  const onResize = () => {
-    const width = (containerDiv as HTMLElement).clientWidth;
-    // A width that did not change cannot move the text layer, and rebuilding it
-    // streams every item on the page.
-    if (currentPage === null || width === 0 || width === lastWidth) return;
-    lastWidth = width;
-    // An animated reveal or a dragged split pane changes width every frame, so
-    // debounce to the frame rather than rebuilding once per callback.
-    if (resizeFrame !== 0) cancelAnimationFrame(resizeFrame);
-    resizeFrame = requestAnimationFrame(() => {
-      resizeFrame = 0;
-      if (currentPage === null) return;
-      // A container that was not laid out rendered a 0x0 canvas; scaling the
-      // text layer over it cannot recover, only rendering the page again can.
-      if (canvas.width === 0) {
-        if (!rerenderQueued && rerender !== null) { rerenderQueued = true; rerender(); }
-        return;
-      }
-      rerenderQueued = false;
-      refreshTextLayer(currentPage).catch(noop);
+  // pdf.js caches every page it hands out; without this a long official
+  // statement retains the operator list and decoded images of every page the
+  // reader visited.
+  const sweep = () => {
+    held.forEach((pdfPage) => {
+      if (screenUses(state.shown, pdfPage) || slotUses(state.render, pdfPage)) return;
+      held.delete(pdfPage);
+      pdfPage.cleanup();
     });
   };
-  const observer = new ResizeObserver(onResize);
-  observer.observe(containerDiv);
-  signal.addEventListener('abort', () => {
-    observer.disconnect();
-    if (resizeFrame !== 0) cancelAnimationFrame(resizeFrame);
-    layerSlot.current?.cancel();
-  });
+
+  const blank = () => {
+    canvas.width = 0;
+    canvas.height = 0;
+    textLayerDiv.replaceChildren();
+  };
+
+  // A cancelled render may still draw until it settles, so the pixels it
+  // leaves are cleared once the canvas is free, unless a later render has
+  // claimed it by then.
+  const blankWhenFree = () => {
+    const settled = canvasFree;
+    void settled.then(() => { if (canvasFree === settled) blank(); });
+  };
+
+  const isRendering = (render: Render): boolean => state.render.tag === 'rendering' && state.render.render === render;
+
+  const cancelRender = () => {
+    const slot = state.render;
+    state.render = idleSlot;
+    switch (slot.tag) {
+      case 'idle':
+        break;
+      case 'rendering': {
+        const stage = slot.render.stage;
+        switch (stage.tag) {
+          case 'painting':
+            stage.task.cancel();
+            blankWhenFree();
+            break;
+          case 'loading':
+          case 'fetched':
+            break;
+        }
+        break;
+      }
+    }
+    sweep();
+  };
+
+  const report = (page: number) => {
+    if (state.reported.tag === 'page' && state.reported.page === page) return;
+    state.reported = { tag: 'page', page };
+    options.onPageChange?.(page);
+  };
+
+  const show = (render: Render, shown: Shown) => {
+    if (signal.aborted || !isRendering(render)) return;
+    state.shown = { tag: 'showing', shown };
+    state.render = idleSlot;
+    sweep();
+    report(shown.key.page);
+  };
+
+  const adopt = (render: Render, pdfPage: PDFPageProxy) => {
+    held.add(pdfPage);
+    if (isRendering(render)) render.stage = { tag: 'fetched', pdfPage };
+    sweep();
+  };
+
+  // The page's own shape sizes the box: the aspect ratio gives it a height
+  // from the width the container and zoom give it, and the natural width is
+  // what a content-sized wrapper asks for. Both live on elements the viewer
+  // owns, so nothing the consumer sets on or above its container can reach them.
+  const shapeBox = (natural: PageViewport) => {
+    pageContainer.style.setProperty('--dvts-page-aspect', `${natural.width} / ${natural.height}`);
+    canvasContainer.style.setProperty('--dvts-page-width', `${natural.width * pdfToCssPixels}px`);
+  };
+
+  // Everything that leaves the screen showing the old page and starts a render
+  // happens in one synchronous step, so the box is measured after it has been
+  // reshaped and before anything awaits.
+  const paint = (render: Render, pdfPage: PDFPageProxy, natural: PageViewport): Painted => {
+    state.shown = blankScreen;
+    textLayerDiv.replaceChildren();
+    sweep();
+    shapeBox(natural);
+    const measured = measure();
+    if (measured.tag === 'hidden') return { tag: 'hidden' };
+    const box = measured.box;
+    render.key = { ...render.key, ...box };
+    const bitmap = fittedBitmap(box);
+    const viewport = pdfPage.getViewport({ scale: box.width / natural.width });
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const task = pdfPage.render({
+      canvas,
+      viewport,
+      transform: [bitmap.width / viewport.width, 0, 0, bitmap.height / viewport.height, 0, 0],
+    });
+    render.stage = { tag: 'painting', pdfPage, task };
+    canvasFree = task.promise.then(noop, noop);
+    return { tag: 'painting', task };
+  };
+
+  const run = async (pdfDocument: PDFDocumentProxy, render: Render): Promise<void> => {
+    const isCurrent = () => !signal.aborted && isRendering(render);
+    // Every await in a render resumes through here, so the render is checked
+    // for currency and layout in the same synchronous step that continues it:
+    // a check made in a separate microtask leaves room for a navigation to
+    // cancel the render and the stale one still to start pdf work. A render
+    // that is superseded or hidden leaves through the funnel below.
+    const checkpoint = (): Checkpoint => {
+      if (!isCurrent()) return { tag: 'superseded' };
+      switch (measure().tag) {
+        case 'hidden':
+          return { tag: 'hidden' };
+        case 'laidOut':
+          return { tag: 'current' };
+      }
+    };
+    const resume = <A>(p: Promise<A>, next: (a: A) => Promise<Exit> | Exit): Promise<Exit> =>
+      p.then((a) => {
+        const at = checkpoint();
+        switch (at.tag) {
+          case 'current':
+            return next(a);
+          case 'superseded':
+          case 'hidden':
+            return at;
+        }
+      });
+    let failed = false;
+    try {
+      const exit = await resume(
+        pdfDocument.getPage(render.key.page).then((pdfPage) => {
+          adopt(render, pdfPage);
+          return pdfPage;
+        }),
+        (pdfPage) => resume(canvasFree, () => {
+          const natural = pdfPage.getViewport({ scale: 1 });
+          const painted = paint(render, pdfPage, natural);
+          switch (painted.tag) {
+            case 'hidden':
+              return painted;
+            case 'painting':
+              return resume(painted.task.promise, () =>
+                resume(pdfPage.getTextContent(), (textContent) => {
+                  const scale = render.key.width / natural.width;
+                  textLayerDiv.style.setProperty('--scale-factor', `${scale}`);
+                  return resume(scaleTextLayer(textContent, pdfPage, scale), (textLayer) => {
+                    textLayerDiv.replaceChildren(textLayer);
+                    show(render, { key: render.key, pdfPage });
+                    return finished;
+                  });
+                }));
+          }
+        }),
+      );
+      switch (exit.tag) {
+        case 'hidden':
+          if (isCurrent() && state.shown.tag === 'blank') blank();
+          break;
+        case 'finished':
+        case 'superseded':
+          break;
+      }
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (isCancelled(err)) return;
+      failed = true;
+      handleError(containerDiv)(err);
+    } finally {
+      const current = isRendering(render);
+      if (current) state.render = idleSlot;
+      sweep();
+      if (current && !failed) reconcile();
+    }
+  };
+
+  // Runs after every event that can change what should be on screen and
+  // compares the paint the current measurements ask for with the one on screen,
+  // so it needs no memory of earlier attempts. A viewer that has just become
+  // hidden re-arms the observer, whose next notification is then the first
+  // non-zero measurement even if the box was hidden and revealed between two
+  // frames.
+  const reconcile = () => {
+    if (signal.aborted || phase.tag === 'loading') return;
+    if (state.render.tag === 'rendering' && state.render.render.key.page !== state.requested) cancelRender();
+    const measured = measure();
+    if (measured.tag === 'hidden') {
+      if (!state.hidden) rearm();
+      state.hidden = true;
+      return;
+    }
+    state.hidden = false;
+    const box = measured.box;
+    const want: RenderKey = { ...box, page: state.requested, zoom: currentZoom() };
+    if (screenMatches(state.shown, want) || slotMatches(state.render, want)) return;
+    cancelRender();
+    const render: Render = { key: want, stage: { tag: 'loading' } };
+    state.render = { tag: 'rendering', render };
+    void run(phase.pdfDocument, render);
+  };
+
+  const request = (page: number) => {
+    if (signal.aborted) return;
+    const whole = integerPage(page);
+    if (whole === undefined) return;
+    state.requested = phase.tag === 'ready' ? clampPage(phase.pdfDocument.numPages)(whole) : whole;
+    pageNumberInput.value = `${state.requested}`;
+    reconcile();
+  };
+
+  // The page box and the container are observed for the viewer's lifetime: a
+  // window listener misses a tab, accordion or modal revealing the container.
+  const observer = new ResizeObserver(reconcile);
+  const observe = () => {
+    observer.observe(containerDiv);
+    observer.observe(pageContainer);
+  };
+  // Observing a box delivers its current size, so re-observing turns "it is
+  // visible now" into a notification instead of waiting for a change nothing
+  // may report. It runs in a task of its own: reconcile can run inside any
+  // observer's delivery, and observing there raises a ResizeObserver loop error.
+  const rearm = () => {
+    setTimeout(() => {
+      if (signal.aborted) return;
+      observer.unobserve(pageContainer);
+      observer.observe(pageContainer);
+    });
+  };
+  observe();
+
+  const watchPixelRatio = () => {
+    matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => {
+      reconcile();
+      watchPixelRatio();
+    }, { signal, once: true });
+  };
+  watchPixelRatio();
 
   signal.addEventListener('abort', () => {
-    if (currentRenderTask !== null) {
-      currentRenderTask.cancel();
-      currentRenderTask = null;
-    }
-    currentPage = null;
+    observer.disconnect();
+    cancelRender();
+    state.shown = blankScreen;
+    sweep();
     wrapperDiv.remove();
     containerDiv.classList.remove('document-viewer-ts');
     containerDiv.removeAttribute('tabIndex');
-    (containerDiv as HTMLElement).style.removeProperty('--scale-factor');
     loadingTask.destroy().catch(noop);
+  });
+
+  pageJumps.set(containerDiv, request);
+  signal.addEventListener('abort', () => {
+    if (pageJumps.get(containerDiv) === request) pageJumps.delete(containerDiv);
   });
 
   const destroy = () => { controller.abort(); };
@@ -251,7 +578,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
       const isValidPage = (page: number) => page <= pdfDocument.numPages && page > 0;
 
       // initial viewer setup
-      pageNumberInput.value = '1';
       pageDiv.textContent = 'Page ';
       outOfDiv.textContent = '/';
       pageCountDiv.textContent = `${pdfDocument.numPages}`;
@@ -261,9 +587,6 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
       fullPageNumberDiv.appendChild(pageCountDiv);
 
       // page container setup
-      const pageContainer = document.createElement('div');
-      pageContainer.className = 'page-container';
-      pageContainer.style.width = `${defaultWidth}%`;
       canvasContainer.style.alignItems = 'center';
       canvasContainer.appendChild(pageContainer);
       canvas.className = 'pdf-viewer-canvas';
@@ -284,49 +607,7 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
       controlsDiv.appendChild(zoomSelect);
       wrapperDiv.appendChild(canvasContainer);
 
-      const renderPage = async (page: number) => {
-        const pdfPage = await upTo(pdfDocument.getPage(page));
-        const originalPageWidth = Number(pdfPage.view[2]) - Number(pdfPage.view[0]) || defaultPageWidth;
-        const renderScale = fittedScale(pdfPage, getZoomVal(originalPageWidth));
-        const viewport = pdfPage.getViewport({ scale: renderScale });
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        canvas.style.width = '100%';
-        const task = pdfPage.render({ canvas, viewport });
-        currentRenderTask = task;
-        try {
-          await upTo(task.promise);
-        } finally {
-          if (currentRenderTask === task) currentRenderTask = null;
-        }
-        const textContent = await upTo(pdfPage.getTextContent());
-        const previous = currentPage;
-        currentPage = { textContent, pdfPage, viewport, originalPageWidth, renderScale };
-        await refreshTextLayer(currentPage);
-        // pdf.js caches every page it hands out; without this a long official
-        // statement retains the operator list and decoded images of every page
-        // the reader visited.
-        if (previous !== null && previous.pdfPage !== pdfPage) previous.pdfPage.cleanup();
-      };
-
-      const displayPage = (page: number): Promise<void> => {
-        requestedPage = page;
-        pageNumberInput.value = `${page}`;
-        // Frees the canvas synchronously so the next chain link can claim it.
-        if (currentRenderTask !== null) currentRenderTask.cancel();
-        renderChain = renderChain
-          .then(() => (signal.aborted || page !== requestedPage ? undefined : renderPage(page)))
-          .catch((err: unknown) => {
-            if (ignorable(err)) return;
-            handleError(containerDiv)(err);
-          });
-        return renderChain;
-      };
-
-      rerender = () => { void displayPage(requestedPage); };
-
       zoomSelect.onchange = () => {
-        const pageNumber = requestedPage;
         const zoomVal = parseInt(zoomSelect.value);
         pageContainer.style.width = `${zoomSelect.value}%`;
         if (zoomVal > 100) {
@@ -334,22 +615,19 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
         } else {
           canvasContainer.style.alignItems = 'center';
         }
-        return displayPage(pageNumber);
+        reconcile();
       };
 
       const skipPage = (direction: number) => () => {
-        const nextPageNumber = requestedPage + direction;
-        if (isValidPage(nextPageNumber)) {
-          void displayPage(nextPageNumber);
-        }
+        const nextPageNumber = state.requested + direction;
+        if (isValidPage(nextPageNumber)) request(nextPageNumber);
       };
       nextButton.onclick = skipPage(1);
       prevButton.onclick = skipPage(-1);
 
       pageNumberInput.onchange = () => {
         const parsed = parseInt(pageNumberInput.value);
-        const pageNumber = Number.isNaN(parsed) ? requestedPage : Math.max(Math.min(parsed, pdfDocument.numPages), 1);
-        void displayPage(pageNumber);
+        request(Number.isNaN(parsed) ? state.requested : parsed);
       };
 
       pageNumberInput.addEventListener('click', (e) => { e.stopPropagation(); }, { signal });
@@ -377,7 +655,8 @@ export const renderPDF = (containerDiv: Element, documentUrl: string): (() => vo
 
       (containerDiv as HTMLDivElement).focus();
 
-      await displayPage(1);
+      phase = { tag: 'ready', pdfDocument };
+      request(state.requested);
     } catch (err) {
       if (ignorable(err)) return;
       // Releases the worker and the observer too; the wrapper goes with it.
@@ -418,7 +697,7 @@ const renderErrorMessage = (containerDiv: Element) => (errorMessage: string) => 
 // the DOM they were built for.
 const teardowns = new WeakMap<Element, () => void>();
 
-const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => void) => {
+const renderDocumentIn = (workerSrc: string, options: ViewerOptions) => (containerDiv: Element): (() => void) => {
   try {
     containerDiv.innerHTML = '';
     const documentUrl = containerDiv.getAttribute('data-document-url');
@@ -432,7 +711,7 @@ const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => 
           (() => globalThis)();
           new File([], 'test.txt');
           GlobalWorkerOptions.workerSrc = workerSrc;
-          return renderPDF(containerDiv, documentUrl);
+          return renderPDF(containerDiv, documentUrl, options);
         } catch {
           renderErrorMessage(containerDiv)('Your browser does not support showing PDF previews. Click the download button to view this document.');
           return noop;
@@ -452,9 +731,9 @@ const renderDocumentIn = (workerSrc: string) => (containerDiv: Element): (() => 
   }
 };
 
-export const renderDocument = (workerSrc: string) => (containerDiv: Element): (() => void) => {
+export const renderDocumentWith = (workerSrc: string, options: ViewerOptions) => (containerDiv: Element): (() => void) => {
   teardowns.get(containerDiv)?.();
-  const destroy = renderDocumentIn(workerSrc)(containerDiv);
+  const destroy = renderDocumentIn(workerSrc, options)(containerDiv);
   const teardown = () => {
     // A superseded render was already torn down when its replacement claimed
     // the container; running this again would blank the live viewer.
@@ -468,6 +747,8 @@ export const renderDocument = (workerSrc: string) => (containerDiv: Element): ((
   teardowns.set(containerDiv, teardown);
   return teardown;
 };
+
+export const renderDocument = (workerSrc: string) => renderDocumentWith(workerSrc, {});
 
 const loadDocuments = (workerSrc: string) => () => {
   const containerDivs = document.getElementsByClassName('viewer-container');
