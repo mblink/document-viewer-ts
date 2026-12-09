@@ -1,5 +1,5 @@
 import { type ComponentProps, Fragment, createElement, startTransition, useLayoutEffect } from 'react';
-import { GlobalWorkerOptions, type PDFDocumentProxy, type PDFPageProxy, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { GlobalWorkerOptions, type PDFDocumentLoadingTask, type PDFDocumentProxy, type PDFPageProxy, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { type Outcome, type ScenarioInput, runScenario } from './model.js';
 import { Viewer, goToPage, init, renderDocument, renderDocumentWith } from '../dist/es2020/index.js';
 import type { RenderTask } from 'pdfjs-dist/types/src/display/api';
@@ -25,14 +25,17 @@ type MountedViewer = {
 };
 
 export type PdfHarness = {
+  afterPdfTeardown: <T>(action: () => T) => Promise<T>;
   afterRenderSettles: (page: number, run: () => void) => void;
   beginRun: () => number;
   goToPage: typeof goToPage;
   hold: (point: HoldPoint, page: number, id?: HoldId) => () => void;
   hooksReady: Promise<void>;
+  nextTask: () => Promise<void>;
   mountViewer: (container: Element, props: ViewerProps) => MountedViewer;
   renderDocument: typeof renderDocument;
   pdfEvents: () => ReadonlyArray<PdfEvent>;
+  untilPdfEvent: (matches: (event: PdfEvent) => boolean, occurrence?: number) => Promise<void>;
   watchPdfEvents: (listener: (event: PdfEvent) => void) => () => void;
   renderDocumentWith: typeof renderDocumentWith;
   workerSrc: string;
@@ -79,6 +82,18 @@ const mountViewer = (container: Element, props: ViewerProps): MountedViewer => {
   };
 };
 
+// A message delivery runs after microtasks and any observer delivery on
+// the stack. A continuation that changes layout cannot re-enter that delivery.
+const nextTask = (): Promise<void> => new Promise((resolve) => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = () => {
+    port1.close();
+    port2.close();
+    resolve();
+  };
+  port2.postMessage(null);
+});
+
 const events: PdfEvent[] = [];
 
 // True when every page box on the page measures zero, which is how a hidden
@@ -101,6 +116,43 @@ const watchPdfEvents = (listener: (event: PdfEvent) => void): (() => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 };
+// Include events recorded before the waiter was installed. A repeated event
+// must reach the requested occurrence, for example after a same-page redraw.
+const untilPdfEvent = (matches: (event: PdfEvent) => boolean, occurrence = 1): Promise<void> =>
+  new Promise((resolve) => {
+    let remaining = occurrence - events.filter(matches).length;
+    if (remaining <= 0) {
+      resolve();
+      return;
+    }
+    const stop = watchPdfEvents((event) => {
+      if (!matches(event)) return;
+      remaining -= 1;
+      if (remaining !== 0) return;
+      stop();
+      resolve();
+    });
+  });
+
+const destroys = new Set<(done: Promise<void>) => void>();
+
+// Scope the subscription to the synchronous action so another viewer cannot
+// satisfy it. Both worker destruction and the load it interrupted must finish.
+const afterPdfTeardown = async <T>(action: () => T): Promise<T> => {
+  const pending: Array<Promise<void>> = [];
+  const add = (done: Promise<void>) => { pending.push(done); };
+  let result: T;
+  destroys.add(add);
+  try {
+    result = action();
+  } finally {
+    destroys.delete(add);
+  }
+  if (pending.length === 0) throw new Error('Viewer teardown did not destroy its PDF loading task');
+  await Promise.all(pending);
+  return result;
+};
+
 type Held = { readonly id: HoldId | undefined; readonly gate: Promise<void> };
 const runs = { current: 0 };
 const beginRun = (): number => {
@@ -163,6 +215,9 @@ const instrumentRender = (task: RenderTask, page: number, held: Held | undefined
   promise.then(() => { record('painted', page, held, run); }, noop);
 };
 
+const isLoadingTaskProto = (proto: unknown): proto is PDFDocumentLoadingTask =>
+  typeof proto === 'object' && proto !== null && 'destroy' in proto;
+
 const isDocumentProto = (proto: unknown): proto is PDFDocumentProxy =>
   typeof proto === 'object' && proto !== null && 'getPage' in proto;
 
@@ -182,11 +237,23 @@ const blankPdf = new TextEncoder().encode([
 const installHooks = async (): Promise<void> => {
   GlobalWorkerOptions.workerSrc = workerSrc;
   const loadingTask = getDocument({ data: blankPdf });
+  const loadingProto: unknown = Object.getPrototypeOf(loadingTask);
   const doc = await loadingTask.promise;
   const docProto: unknown = Object.getPrototypeOf(doc);
   const pageProto: unknown = Object.getPrototypeOf(await doc.getPage(1));
   await loadingTask.destroy();
   if (!isDocumentProto(docProto) || !isPageProto(pageProto)) throw new Error('pdf.js prototypes not found');
+
+  if (!isLoadingTaskProto(loadingProto)) throw new Error('pdf.js loading task prototype not found');
+  const originalDestroy = loadingProto.destroy;
+  loadingProto.destroy = function () {
+    const done = originalDestroy.call(this);
+    if (destroys.size > 0) {
+      const settled = Promise.all([done, this.promise.then(noop, noop)]).then(noop);
+      destroys.forEach((listen) => { listen(settled); });
+    }
+    return done;
+  };
 
   const originalGetPage = docProto.getPage;
   docProto.getPage = async function (pageNumber: number) {
@@ -235,13 +302,16 @@ const installHooks = async (): Promise<void> => {
 
 // Every export is reached through the package root, as a consumer would.
 const pdfHarness: PdfHarness = {
+  afterPdfTeardown,
   afterRenderSettles,
   beginRun,
   goToPage,
   hold,
   hooksReady: installHooks(),
   mountViewer,
+  nextTask,
   pdfEvents: () => events.slice(),
+  untilPdfEvent,
   watchPdfEvents,
   renderDocument,
   renderDocumentWith,

@@ -1,9 +1,9 @@
-import type {} from '../example/example.js';
 import { Page, expect, test } from '@playwright/test';
+import type { PdfEvent } from '../example/example.js';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 type Probe = { reported: number[]; snapshots: string[]; layers: string[]; goTo: (page: number) => void; teardown: () => void };
-type EventKind = 'getPage' | 'gotPage' | 'textReady' | 'gotText' | 'render' | 'cancel' | 'painted' | 'cleanup';
+type EventKind = PdfEvent['kind'];
 type HoldPoint = 'getPage' | 'getTextContent' | 'render';
 type Mount = {
   update: (props: { page?: number; log: string }) => void;
@@ -13,7 +13,7 @@ type Mount = {
 
 declare global {
   interface Window {
-    wait: (ms: number) => Promise<void>;
+    whenMutated: (target: Element, options: MutationObserverInit, ready: () => boolean) => Promise<void>;
     probes: Record<string, Probe>;
     mounts: Record<string, Mount>;
     logs: Record<string, number[]>;
@@ -32,9 +32,61 @@ const fixture = 'https://raw.githubusercontent.com/mozilla/pdf.js/ba2edeae/web/c
 
 const sameCanvasError = /Cannot use the same canvas during multiple render/i;
 
-// Superseded renders reject asynchronously; a negative assertion has to wait
-// for them rather than read an empty array before they arrive.
-const settle = (page: Page) => page.waitForTimeout(2000);
+const afterTask = (page: Page) => page.evaluate(() => window.documentViewerHarness.nextTask());
+
+const expectEvent = (page: Page, kind: EventKind, n: number, occurrence = 1) =>
+  page.evaluate((target) =>
+    window.documentViewerHarness.untilPdfEvent((event) => event.kind === target.kind && event.page === target.n, target.occurrence),
+  { kind, n, occurrence });
+
+const eventsOf = (page: Page, kind: EventKind) =>
+  page.evaluate((k) => window.documentViewerHarness.pdfEvents().filter((e) => e.kind === k).map((e) => e.page), kind);
+
+const releaseSettlingRender = (page: Page, n: number, key: string) =>
+  page.evaluate((held) => new Promise<void>((resolve) => {
+    window.documentViewerHarness.afterRenderSettles(held.n, resolve);
+    window.releases[held.key]?.();
+  }), { n, key });
+
+const openHarness = async (page: Page) => {
+  await page.goto('./harness.html');
+  await page.evaluate(() => window.documentViewerHarness.hooksReady);
+};
+
+const markLayer = (page: Page, id = 'doc-1') =>
+  page.locator('#' + id + ' .textLayer').evaluate((layer) => { layer.setAttribute('data-previous-layer', ''); });
+
+const awaitLayer = (page: Page, id = 'doc-1', matchBitmap = false) =>
+  page.locator('#' + id).evaluate((viewer, sized) => window.whenMutated(viewer, { childList: true, subtree: true }, () => {
+    if (viewer.querySelector('.textLayer:not([data-previous-layer])') === null) return false;
+    if (!sized) return true;
+    // A layer can arrive for an intermediate resize. These viewports are
+    // below the pdf.js cap, so the final bitmap identifies its layer.
+    const box = viewer.querySelector<HTMLElement>('.page-container');
+    const canvas = viewer.querySelector('canvas');
+    const factor = Math.max(window.devicePixelRatio, 2.5 * 96 / 72);
+    return box !== null && canvas?.width === Math.round(box.offsetWidth * factor);
+  }), matchBitmap);
+
+const awaitStyleWidth = (page: Page, width: string) =>
+  page.locator('#doc-1 .page-container').evaluate((box, expected) =>
+    window.whenMutated(box, { attributes: true, attributeFilter: ['style'] }, () =>
+      box instanceof HTMLElement && box.style.width === expected), width);
+
+const awaitCanvasBlank = (page: Page, id: string) =>
+  page.locator('#' + id + ' canvas').evaluate((canvas) =>
+    window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () =>
+      canvas instanceof HTMLCanvasElement && canvas.width === 0));
+
+const mountVanilla = (page: Page, id: string) =>
+  page.evaluate(({ url, probeId }) => {
+    const { renderDocument, workerSrc } = window.documentViewerHarness;
+    const viewer = document.createElement('div');
+    viewer.id = probeId;
+    viewer.dataset.documentUrl = url;
+    document.body.append(viewer);
+    window.mappedTeardowns = [renderDocument(workerSrc)(viewer)];
+  }, { url: fixture, probeId: id });
 
 const collectErrors = (page: Page): string[] => {
   const errors: string[] = [];
@@ -50,7 +102,18 @@ test.describe('pdf viewer', () => {
     // These specs wait on renders that report completion only as DOM changes,
     // so the wait belongs in the page rather than inline at seven call sites.
     await page.addInitScript(() => {
-      window.wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+      window.whenMutated = (target, options, ready) => new Promise((resolve) => {
+        if (ready()) {
+          resolve();
+          return;
+        }
+        const observer = new MutationObserver(() => {
+          if (!ready()) return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(target, options);
+      });
       window.probes = {};
       window.mounts = {};
       window.logs = {};
@@ -102,39 +165,56 @@ test.describe('pdf viewer', () => {
     await pageForward.click();
     await expect(pageNumber).toHaveValue('4');
 
-    const pageContainer = doc1.locator('.page-container');
-    await expect.poll(() => pageContainer.evaluate((e) => e instanceof HTMLElement ? e.style.width : '')).toBe('80%');
+    await awaitStyleWidth(page, '80%');
     const zoomSelect = doc1.locator('.zoom-select');
     await expect(zoomSelect).toHaveValue('80');
     await zoomSelect.selectOption('100');
     await expect(zoomSelect).toHaveValue('100');
-    await expect.poll(() => pageContainer.evaluate((e) => e instanceof HTMLElement ? e.style.width : '')).toBe('100%');
+    await awaitStyleWidth(page, '100%');
   });
 
   test('rapid page navigation does not race the canvas', async ({ page }) => {
+    await openHarness(page);
     const errors = collectErrors(page);
-    const doc1 = page.locator('#doc-1');
+    await mountVanilla(page, 'navigation');
+    const doc1 = page.locator('#navigation');
     await expect(doc1.locator('.textLayer')).toBeAttached();
 
     const pageForward = doc1.locator('.next-button');
-    // Faster than a render can finish, which is what claimed the canvas twice.
-    for (let i = 0; i < 10; i++) {
+    await markLayer(page, 'navigation');
+    await page.evaluate(() => {
+      window.releases.paint = window.documentViewerHarness.hold('render', 2);
+    });
+    await pageForward.click();
+    await expectEvent(page, 'render', 2);
+    // The first render still owns the canvas while the remaining clicks land.
+    for (let i = 0; i < 9; i++) {
       await pageForward.click({ noWaitAfter: true });
     }
 
     const pageNumber = doc1.locator('input.page-number-input');
     await expect(pageNumber).toHaveValue('11');
+    await expectEvent(page, 'gotPage', 11);
+    await afterTask(page);
+    expect(await eventsOf(page, 'render')).toEqual([1, 2]);
+    await releaseSettlingRender(page, 2, 'paint');
+    await awaitLayer(page, 'navigation');
     await expect(doc1.locator('.textLayer')).toBeAttached();
-    // The failure arrives as an async rejection, so let superseded renders settle.
-    await settle(page);
     expect(errors.filter((e) => sameCanvasError.test(e))).toEqual([]);
   });
 
   test('holding a key to skip pages settles on the landed page', async ({ page }) => {
+    await openHarness(page);
     const errors = collectErrors(page);
-    const doc1 = page.locator('#doc-1');
+    await mountVanilla(page, 'navigation');
+    const doc1 = page.locator('#navigation');
     await expect(doc1.locator('.textLayer')).toBeAttached();
     await doc1.click({ position: { x: 5, y: 5 } });
+
+    await markLayer(page, 'navigation');
+    await page.evaluate(() => {
+      window.releases.keys = window.documentViewerHarness.hold('getPage', 2);
+    });
 
     // Dispatched in one synchronous burst: this is what auto-repeat does while
     // a key is held, and awaiting each press instead would hide the overlap.
@@ -146,17 +226,24 @@ test.describe('pdf viewer', () => {
 
     const pageNumber = doc1.locator('input.page-number-input');
     await expect(pageNumber).toHaveValue('9');
-    await settle(page);
+    await expectEvent(page, 'pageReady', 2);
+    await awaitLayer(page, 'navigation');
+    await page.evaluate(() => { window.releases.keys?.(); });
+    await expectEvent(page, 'gotPage', 2);
+    await afterTask(page);
+    expect(await eventsOf(page, 'render')).not.toContain(2);
     // scaleTextLayer replaces rather than appends, so a count can never catch a
     // superseded run winning; compare the text itself against the same page
     // reached without a burst.
     const burstText = await doc1.locator('.text-layer > .textLayer').innerText();
 
-    await page.goto('./viewer.html');
+    await openHarness(page);
+    await mountVanilla(page, 'navigation');
     await expect(doc1.locator('.textLayer span').first()).toBeAttached();
+    await markLayer(page, 'navigation');
     await doc1.locator('input.page-number-input').fill('9');
     await doc1.locator('input.page-number-input').blur();
-    await settle(page);
+    await awaitLayer(page, 'navigation');
     const directText = await doc1.locator('.text-layer > .textLayer').innerText();
 
     expect(burstText.length).toBeGreaterThan(0);
@@ -165,6 +252,7 @@ test.describe('pdf viewer', () => {
   });
 
   test('resizing leaves exactly one text layer', async ({ page }) => {
+    await page.setViewportSize({ width: 1000, height: 700 });
     const doc1 = page.locator('#doc-1');
     await expect(doc1.locator('.textLayer')).toBeAttached();
 
@@ -175,12 +263,15 @@ test.describe('pdf viewer', () => {
       await pageForward.click();
     }
 
+    await expect(doc1.locator('.textLayer')).toBeAttached();
+    await markLayer(page);
+
     // Resizes fire outside the render chain, so several scaleTextLayer runs are
     // in flight at once and the newest must be the one that lands.
     await page.setViewportSize({ width: 900, height: 700 });
     await page.setViewportSize({ width: 1100, height: 700 });
     await page.setViewportSize({ width: 1280, height: 720 });
-    await settle(page);
+    await awaitLayer(page, 'doc-1', true);
 
     await expect(doc1.locator('.text-layer > .textLayer')).toHaveCount(1);
     await expect(doc1.locator('.textLayer span').first()).toBeAttached();
@@ -201,55 +292,48 @@ test.describe('pdf viewer', () => {
   });
 
   test('teardown releases the viewer and its listeners', async ({ page }) => {
+    await openHarness(page);
     const errors = collectErrors(page);
-    const result = await page.evaluate(async (fixtureUrl) => {
-      const { renderDocument, workerSrc } = window.documentViewerHarness;
-      const div = document.createElement('div');
-      div.className = 'viewer-container';
-      div.id = 'probe';
-      div.setAttribute('data-document-url', fixtureUrl);
-      document.body.appendChild(div);
-
-      const teardown = renderDocument(workerSrc)(div);
-      await window.wait(2500);
+    await mountVanilla(page, 'probe');
+    await awaitLayer(page, 'probe');
+    const result = await page.evaluate(async () => {
+      const div = document.getElementById('probe')!;
       const rendered = div.querySelectorAll('canvas').length;
-
-      teardown();
-      await window.wait(2500);
+      await window.documentViewerHarness.afterPdfTeardown(() => {
+        window.mappedTeardowns[0]?.();
+      });
       const afterTeardown = div.children.length;
 
-      // A leaked keydown listener would still drive the torn-down closure.
+      // The viewer's live key handler stops propagation even when a request
+      // can no longer change the torn-down viewer.
+      let bubbled = false;
+      document.body.addEventListener('keydown', () => { bubbled = true; }, { once: true });
       div.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-      await window.wait(2500);
-      const afterKey = div.children.length;
-
-      return { rendered, afterTeardown, afterKey };
-    }, fixture);
+      await window.documentViewerHarness.nextTask();
+      return { rendered, afterTeardown, afterKey: div.children.length, bubbled };
+    });
 
     expect(result.rendered).toBe(1);
-    // destroy() must remove the viewer it built, not just stop rendering into it.
     expect(result.afterTeardown).toBe(0);
     expect(result.afterKey).toBe(0);
-    await settle(page);
+    expect(result.bubbled).toBe(true);
     expect(errors.filter((e) => sameCanvasError.test(e))).toEqual([]);
   });
 
   test('tearing down mid-load does not surface an error to the user', async ({ page }) => {
+    await openHarness(page);
     const errors = collectErrors(page);
     const result = await page.evaluate(async (fixtureUrl) => {
-      const { renderDocument, workerSrc } = window.documentViewerHarness;
+      const { afterPdfTeardown, renderDocument, workerSrc } = window.documentViewerHarness;
       const div = document.createElement('div');
-      div.className = 'viewer-container';
       div.id = 'probe-3';
-      div.setAttribute('data-document-url', fixtureUrl);
+      div.dataset.documentUrl = fixtureUrl;
       document.body.appendChild(div);
 
-      // Destroyed while the document is still loading: pdf.js rejects the
-      // loading promise with a plain Error, which must not reach handleError.
-      const teardown = renderDocument(workerSrc)(div);
-      teardown();
-      await window.wait(3000);
-
+      // Destroy while the document is still loading. Read the DOM after both
+      // destruction and the interrupted load have settled.
+      await afterPdfTeardown(renderDocument(workerSrc)(div));
+      await window.documentViewerHarness.nextTask();
       return {
         errorMessages: div.querySelectorAll('.error-message').length,
         children: div.children.length,
@@ -258,24 +342,23 @@ test.describe('pdf viewer', () => {
 
     expect(result.errorMessages).toBe(0);
     expect(result.children).toBe(0);
-    await settle(page);
     expect(errors.filter((e) => sameCanvasError.test(e))).toEqual([]);
   });
 
   test('re-rendering a container leaves exactly one viewer', async ({ page }) => {
+    await openHarness(page);
     const errors = collectErrors(page);
     const counts = await page.evaluate(async (fixtureUrl) => {
-      const { renderDocument, workerSrc } = window.documentViewerHarness;
+      const { afterPdfTeardown, renderDocument, workerSrc } = window.documentViewerHarness;
       const div = document.createElement('div');
-      div.className = 'viewer-container';
       div.id = 'probe-2';
-      div.setAttribute('data-document-url', fixtureUrl);
+      div.dataset.documentUrl = fixtureUrl;
       document.body.appendChild(div);
 
       // What init() does on call and on load, and what StrictMode does on mount.
       renderDocument(workerSrc)(div);
-      renderDocument(workerSrc)(div);
-      await window.wait(3000);
+      await afterPdfTeardown(() => renderDocument(workerSrc)(div));
+      await window.whenMutated(div, { childList: true, subtree: true }, () => div.querySelector('.textLayer') !== null);
       return {
         wrappers: div.querySelectorAll('.wrapper').length,
         canvases: div.querySelectorAll('canvas').length,
@@ -284,30 +367,26 @@ test.describe('pdf viewer', () => {
 
     expect(counts.wrappers).toBe(1);
     expect(counts.canvases).toBe(1);
-    await settle(page);
     expect(errors.filter((e) => sameCanvasError.test(e))).toEqual([]);
   });
 
   test('a superseded teardown leaves the live render alone', async ({ page }) => {
-    const result = await page.evaluate(async (fixtureUrl) => {
-      const { renderDocument, workerSrc } = window.documentViewerHarness;
-      const div = document.createElement('div');
-      div.className = 'viewer-container';
-      div.id = 'probe-4';
-      div.setAttribute('data-document-url', fixtureUrl);
-      document.body.appendChild(div);
-
-      const teardownA = renderDocument(workerSrc)(div);
-      await window.wait(2500);
-      renderDocument(workerSrc)(div);
-      await window.wait(2500);
+    await openHarness(page);
+    await mountVanilla(page, 'probe-4');
+    await awaitLayer(page, 'probe-4');
+    const result = await page.evaluate(async () => {
+      const { afterPdfTeardown, renderDocument, workerSrc } = window.documentViewerHarness;
+      const div = document.getElementById('probe-4')!;
+      const teardownA = window.mappedTeardowns[0];
+      await afterPdfTeardown(() => renderDocument(workerSrc)(div));
+      await window.whenMutated(div, { childList: true, subtree: true }, () => div.querySelector('.textLayer') !== null);
       const live = div.querySelectorAll('canvas').length;
 
       // A holds a teardown for a render that no longer owns the container.
-      teardownA();
-      await window.wait(2500);
+      teardownA?.();
+      await window.documentViewerHarness.nextTask();
       return { live, afterStale: div.querySelectorAll('canvas').length };
-    }, fixture);
+    });
 
     expect(result.live).toBe(1);
     expect(result.afterStale).toBe(1);
@@ -322,7 +401,7 @@ test.describe('pdf viewer', () => {
       div.setAttribute('data-document-url', '/definitely-not-a-real-document.pdf');
       document.body.appendChild(div);
       renderDocument(workerSrc)(div);
-      await window.wait(6000);
+      await window.whenMutated(div, { childList: true }, () => div.querySelector('.error-message') !== null);
       return {
         spinners: div.querySelectorAll('.lds-ring').length,
         errors: div.querySelectorAll('.error-message').length,
@@ -345,9 +424,10 @@ test.describe('pdf viewer', () => {
     // What a classic, non-overlay scrollbar does on Windows and Linux: the
     // canvas lays out inside .wrapper, so it is narrower than the container
     // that --scale-factor would otherwise be derived from.
+    await markLayer(page);
     await page.addStyleTag({ content: '.document-viewer-ts .wrapper { border-right: 15px solid transparent; }' });
     await page.setViewportSize({ width: 1100, height: 800 });
-    await settle(page);
+    await awaitLayer(page, 'doc-1', true);
 
     const box = await page.evaluate(() => {
       const c = document.querySelector('#doc-1-canvas');
@@ -363,7 +443,9 @@ test.describe('pdf viewer', () => {
   test('a consumer width on the wrapper sets the page width and scroll range at 50% and 400% zoom', async ({ page }) => {
     const doc1 = page.locator('#doc-1');
     await expect(doc1.locator('.textLayer span').first()).toBeAttached();
+    await markLayer(page);
     await page.addStyleTag({ content: '.document-viewer-ts .wrapper { width: 60%; }' });
+    await awaitLayer(page, 'doc-1', true);
 
     const measure = () => page.evaluate(() => {
       const w = document.querySelector('#doc-1 .wrapper');
@@ -380,8 +462,9 @@ test.describe('pdf viewer', () => {
     });
 
     for (const zoom of [50, 400]) {
+      await markLayer(page);
       await doc1.locator('.zoom-select').selectOption(`${zoom}`);
-      await settle(page);
+      await awaitLayer(page);
       const m = await measure();
       expect(m).not.toBeNull();
       expect(Math.abs(m!.wrapper - m!.host * 0.6)).toBeLessThanOrEqual(2);
@@ -421,16 +504,25 @@ test.describe('pdf viewer', () => {
 
   test('a viewer whose wrapper starts display:none renders once the consumer reveals it', async ({ page }) => {
     await page.addInitScript(consumerStyle('.document-viewer-ts .wrapper { display: none; }'));
-    await page.goto('./viewer.html');
-    const doc1 = page.locator('#doc-1');
+    await openHarness(page);
+    await mountVanilla(page, 'wrapper-hidden');
+    const doc1 = page.locator('#wrapper-hidden');
     await expect(doc1.locator('input.page-number-input')).toBeAttached({ timeout: 20000 });
-    await settle(page);
+    // Deliver a rendering opportunity while the wrapper is still hidden.
+    await doc1.evaluate((host) => new Promise<void>((resolve) => {
+      const observer = new ResizeObserver(() => {
+        observer.disconnect();
+        resolve();
+      });
+      observer.observe(host);
+    }));
     await expect(doc1.locator('.textLayer span')).toHaveCount(0);
 
     await page.evaluate(() => document.querySelector('#consumer-style')?.remove());
     await expect(doc1.locator('.textLayer span').first()).toBeAttached({ timeout: 20000 });
-    const width = await page.evaluate(() => document.querySelector('#doc-1-canvas')?.getBoundingClientRect().width ?? 0);
+    const width = await doc1.locator('canvas').evaluate((canvas) => canvas.getBoundingClientRect().width);
     expect(width).toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.documentViewerHarness.pdfEvents().filter((event) => event.hidden))).toEqual([]);
   });
 
   test('serves the pdfjs wasm decoders beside the worker', async ({ page }) => {
@@ -704,16 +796,6 @@ test.describe('pdf viewer', () => {
       const releaseAt = (page: Page, point: HoldPoint, n: number) =>
         page.evaluate(({ point: p, n: target }) => { window.releases[`${p}:${target}`]?.(); }, { point, n });
 
-      const eventsOf = (page: Page, kind: EventKind) =>
-        page.evaluate((k) => window.documentViewerHarness.pdfEvents().filter((e) => e.kind === k).map((e) => e.page), kind);
-
-      const expectEvent = (page: Page, kind: EventKind, n: number) =>
-        expect.poll(() => eventsOf(page, kind), within).toContain(n);
-
-      // Continuations of a released pdf.js call are microtasks, which a
-      // macrotask turn flushes.
-      const flush = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => { setTimeout(resolve, 0); }));
-
       const nextFrames = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => {
         requestAnimationFrame(() => { requestAnimationFrame(() => { resolve(); }); });
       }));
@@ -741,7 +823,7 @@ test.describe('pdf viewer', () => {
 
         await releaseAt(page, 'getPage', 2);
         await expectEvent(page, 'gotPage', 2);
-        await flush(page);
+        await afterTask(page);
         expect(await eventsOf(page, 'render')).not.toContain(2);
         expect(await layersOf(page, 'p8')).not.toContain(await expectedText(2));
         expect(await reportedOf(page, 'p8')).toEqual([1, 3]);
@@ -758,7 +840,7 @@ test.describe('pdf viewer', () => {
 
         await releaseAt(page, 'getPage', 2);
         await expectEvent(page, 'gotPage', 2);
-        await flush(page);
+        await afterTask(page);
         await nextFrames(page);
         expect(await eventsOf(page, 'render')).toEqual([1]);
         expect(await reportedOf(page, 'p7')).toEqual([1]);
@@ -775,7 +857,7 @@ test.describe('pdf viewer', () => {
         await expectEvent(page, 'render', 2);
         await jump(page, 'p18', 3);
         await expectEvent(page, 'gotPage', 3);
-        await flush(page);
+        await afterTask(page);
         expect(await eventsOf(page, 'render')).toEqual([1, 2]);
 
         // Lands page 4's request between the microtask that sees page 3's
@@ -785,14 +867,14 @@ test.describe('pdf viewer', () => {
         });
         await releaseAt(page, 'render', 2);
         await expectEvent(page, 'getPage', 4);
-        await flush(page);
+        await afterTask(page);
 
         const log = await page.evaluate(() => window.documentViewerHarness.pdfEvents().map((e) => `${e.kind}:${e.page}`));
         const cleanedAt = log.indexOf('cleanup:3');
         expect(cleanedAt).toBeGreaterThanOrEqual(0);
         expect(log.slice(cleanedAt)).not.toContain('render:3');
         expect(await eventsOf(page, 'painted')).not.toContain(3);
-        await expect.poll(() => page.locator('#p18 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1), within).toBe(0);
+        await awaitCanvasBlank(page, 'p18');
 
         await releaseAt(page, 'getPage', 4);
         await expectReported(page, 'p18', [1, 4]);
@@ -805,12 +887,11 @@ test.describe('pdf viewer', () => {
         await holdAt(page, 'getTextContent', 2);
         await jump(page, 'p19', 2);
         await expectEvent(page, 'painted', 2);
-        await expect.poll(() => page.locator('#p19 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1), within)
-          .toBeGreaterThan(0);
+        expect(await page.locator('#p19 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1)).toBeGreaterThan(0);
 
         await holdAt(page, 'getPage', 3);
         await jump(page, 'p19', 3);
-        await expect.poll(() => page.locator('#p19 canvas').evaluate((el) => el instanceof HTMLCanvasElement ? el.width : -1), within).toBe(0);
+        await awaitCanvasBlank(page, 'p19');
         await expect(page.locator('#p19 .text-layer > *')).toHaveCount(0);
         expect(await reportedOf(page, 'p19')).toEqual([1]);
 
@@ -835,10 +916,10 @@ test.describe('pdf viewer', () => {
           if (!host) return false;
           host.style.display = 'none';
           window.releases['getTextContent:2']?.();
-          const heard = () => window.documentViewerHarness.pdfEvents().some((e) => e.kind === 'gotText' && e.page === 2);
-          for (let i = 0; i < 10000 && !heard(); i++) await Promise.resolve();
-          for (let i = 0; i < 100; i++) await Promise.resolve();
-          const received = heard() && getComputedStyle(host).display === 'none';
+          await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2);
+          const canvas = host.querySelector('canvas')!;
+          await window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () => canvas.width === 0);
+          const received = getComputedStyle(host).display === 'none';
           host.style.display = 'block';
           return received;
         });
@@ -858,23 +939,24 @@ test.describe('pdf viewer', () => {
         await setShown(page, 'p23', false);
         await releaseAt(page, 'getTextContent', 2);
         await expectEvent(page, 'gotText', 2);
-        await flush(page);
+        await afterTask(page);
         await nextFrames(page);
         await nextFrames(page);
         expect(await reportedOf(page, 'p23')).toEqual([1]);
 
         await holdAt(page, 'getTextContent', 2);
         await setShown(page, 'p23', true);
-        await expect.poll(async () => (await eventsOf(page, 'textReady')).filter((n) => n === 2).length, within).toBe(2);
+        await expectEvent(page, 'textReady', 2, 2);
+        expect((await eventsOf(page, 'textReady')).filter((n) => n === 2)).toHaveLength(2);
 
         await page.evaluate(async () => {
           const host = document.getElementById('p23')?.parentElement;
           if (!host) return;
           host.style.display = 'none';
           window.releases['getTextContent:2']?.();
-          const heard = () => window.documentViewerHarness.pdfEvents().filter((e) => e.kind === 'gotText' && e.page === 2).length === 2;
-          for (let i = 0; i < 10000 && !heard(); i++) await Promise.resolve();
-          for (let i = 0; i < 100; i++) await Promise.resolve();
+          await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2, 2);
+          const canvas = host.querySelector('canvas')!;
+          await window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () => canvas.width === 0);
           host.style.display = 'block';
         });
         await expectReported(page, 'p23', [1, 2]);
@@ -886,7 +968,7 @@ test.describe('pdf viewer', () => {
         await openVanilla(page, 'p24');
         await expect(page.locator('#p24 input.page-number-input')).toBeAttached(within);
         await jump(page, 'p24', 2);
-        for (let i = 0; i < 12; i++) await nextFrames(page);
+        await nextFrames(page);
         for (const kind of ['getPage', 'render', 'textReady', 'cleanup'] as const) {
           expect(await eventsOf(page, kind)).toEqual([]);
         }
@@ -895,6 +977,7 @@ test.describe('pdf viewer', () => {
         await page.addStyleTag({ content: '#p24 .page-container { display: block; }' });
         await expectReported(page, 'p24', [2]);
         await expectText(page, 'p24', 2);
+        expect(await page.evaluate(() => window.documentViewerHarness.pdfEvents().filter((event) => event.hidden))).toEqual([]);
       });
 
       test('a page painted and then superseded is released and never displayed or reported', async ({ page }) => {
@@ -926,7 +1009,7 @@ test.describe('pdf viewer', () => {
         await holdAt(page, 'getPage', 3);
         await jump(page, 'p11', 3);
         await expectEvent(page, 'getPage', 3);
-        await flush(page);
+        await afterTask(page);
         await nextFrames(page);
         expect(await eventsOf(page, 'cleanup')).toEqual([]);
         expect(await reportedOf(page, 'p11')).toEqual([1]);
@@ -975,7 +1058,7 @@ test.describe('pdf viewer', () => {
         await setShown(page, 'p12', false);
         await releaseAt(page, 'getPage', 1);
         await expectEvent(page, 'gotPage', 1);
-        await flush(page);
+        await afterTask(page);
         expect(await eventsOf(page, 'render')).toEqual([]);
         expect(await reportedOf(page, 'p12')).toEqual([]);
 
@@ -1009,7 +1092,7 @@ test.describe('pdf viewer', () => {
         await setShown(page, 'p21', false);
         await releaseAt(page, 'getTextContent', 1);
         await expectEvent(page, 'gotText', 1);
-        await flush(page);
+        await afterTask(page);
         expect(await reportedOf(page, 'p21')).toEqual([]);
 
         await setShown(page, 'p21', true);
@@ -1083,7 +1166,7 @@ test.describe('pdf viewer', () => {
         await jump(page, 'p16', 4);
         await releaseAt(page, 'getTextContent', 2);
         await expectEvent(page, 'gotText', 2);
-        await flush(page);
+        await afterTask(page);
         await nextFrames(page);
         expect(await eventsOf(page, 'getPage')).toEqual([1, 2]);
         expect(await reportedOf(page, 'p16')).toEqual([1]);
@@ -1103,8 +1186,7 @@ test.describe('pdf viewer', () => {
         expect((await eventsOf(page, 'cleanup')).slice().sort()).toEqual([1, 2]);
 
         await jump(page, 'p22', 4);
-        await releaseAt(page, 'render', 2);
-        await flush(page);
+        await releaseSettlingRender(page, 2, 'render:2');
         await nextFrames(page);
         expect(await eventsOf(page, 'painted')).toEqual([1]);
         expect(await eventsOf(page, 'getPage')).toEqual([1, 2]);
@@ -1187,10 +1269,8 @@ test.describe('pdf viewer', () => {
       await expectLog(page, 'r5-a', [1]);
       await page.evaluate(() => { window.releases['getTextContent:2'] = window.documentViewerHarness.hold('getTextContent', 2); });
       await updateReact(page, 'r5', { page: 2, log: 'r5-a' });
-      await expect.poll(() => page.evaluate(() => window.documentViewerHarness.pdfEvents().some((e) => e.kind === 'painted' && e.page === 2)), within)
-        .toBe(true);
-      await expect.poll(() => page.evaluate(() => window.documentViewerHarness.pdfEvents().some((e) => e.kind === 'textReady' && e.page === 2)), within)
-        .toBe(true);
+      await expectEvent(page, 'painted', 2);
+      await expectEvent(page, 'textReady', 2);
 
       await transitionReact(page, 'r5', { page: 3, log: 'r5-b' }, 'getTextContent:2');
       await expectLog(page, 'r5-b', [3]);
@@ -1201,17 +1281,19 @@ test.describe('pdf viewer', () => {
     });
 
     test('react: unmounting tears the viewer down without errors', async ({ page }) => {
+      await openHarness(page);
       const errors: string[] = [];
       page.on('pageerror', (e) => errors.push(String(e)));
       await mountReact(page, 'r4', { page: 2, log: 'r4' });
       await expectLog(page, 'r4', [2]);
-      const state = await page.evaluate(() => {
+      const state = await page.evaluate(async () => {
         const mount = window.mounts.r4;
         const viewer = document.getElementById('r4');
         const input = viewer?.querySelector<HTMLInputElement>('input.page-number-input');
         if (mount === undefined || !viewer || !input) return null;
-        mount.unmount();
+        await window.documentViewerHarness.afterPdfTeardown(mount.unmount);
         window.documentViewerHarness.goToPage(viewer)(3);
+        await window.documentViewerHarness.nextTask();
         return {
           detachedInput: input.value,
           children: viewer.children.length,
@@ -1219,7 +1301,6 @@ test.describe('pdf viewer', () => {
         };
       });
       expect(state).toEqual({ detachedInput: '2', children: 0, rendered: false });
-      await settle(page);
       expect(await logOf(page, 'r4')).toEqual([2]);
       expect(errors).toEqual([]);
     });
