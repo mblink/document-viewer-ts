@@ -1,6 +1,6 @@
 {
   "name": "document-viewer-ts",
-  "version": "2.2.0-legacy",
+  "version": "3.0.0",
   "description": "PDF and MS Doc viewer written in TypeScript for React and vanilla JavaScript",
   "type": "module",
   "exports": {
@@ -100,8 +100,5 @@
     "react-dom": {
       "optional": true
     }
-  },
-  "publishConfig": {
-    "tag": "latest"
   }
 }
