@@ -84,6 +84,17 @@ const awaitCanvasBlank = (page: Page, id: string) =>
     window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () =>
       canvas instanceof HTMLCanvasElement && canvas.width === 0));
 
+const awaitLayoutDelivery = (page: Page, id: string) =>
+  page.locator('#' + id).evaluate((host) => {
+    let delivered: () => void = () => undefined;
+    const delivery = new Promise<void>((resolve) => { delivered = resolve; });
+    const observer = new ResizeObserver(() => { delivered(); });
+    observer.observe(host);
+    return window.documentViewerHarness.withEventDeadline(delivery, () =>
+      'Expected a resize delivery for ' + host.id + '. Observed ' + host.clientWidth + 'x' + host.clientHeight)
+      .finally(() => { observer.disconnect(); });
+  });
+
 const mountVanilla = (page: Page, id: string) =>
   page.evaluate(({ url, probeId }) => {
     const { renderDocument, workerSrc } = window.documentViewerHarness;
@@ -531,14 +542,8 @@ test.describe('pdf viewer', () => {
     await mountVanilla(page, 'wrapper-hidden');
     const doc1 = page.locator('#wrapper-hidden');
     await expect(doc1.locator('input.page-number-input')).toBeAttached({ timeout: 20000 });
-    // Deliver a rendering opportunity while the wrapper is still hidden.
-    await doc1.evaluate((host) => new Promise<void>((resolve) => {
-      const observer = new ResizeObserver(() => {
-        observer.disconnect();
-        resolve();
-      });
-      observer.observe(host);
-    }));
+    // Observe the outer viewer while its wrapper is still hidden.
+    await awaitLayoutDelivery(page, 'wrapper-hidden');
     await expect(doc1.locator('.textLayer span')).toHaveCount(0);
 
     await page.evaluate(() => document.querySelector('#consumer-style')?.remove());
@@ -1006,7 +1011,8 @@ test.describe('pdf viewer', () => {
         await openVanilla(page, 'p24');
         await expect(page.locator('#p24 input.page-number-input')).toBeAttached(within);
         await jump(page, 'p24', 2);
-        await nextFrames(page);
+        // The outer viewer can deliver a resize while its page box is hidden.
+        await awaitLayoutDelivery(page, 'p24');
         for (const kind of ['getPage', 'render', 'textReady', 'cleanup'] as const) {
           expect(await eventsOf(page, kind)).toEqual([]);
         }

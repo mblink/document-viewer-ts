@@ -22,7 +22,7 @@ The corollary: the tests are slower and more valuable than unit tests. Treat a f
 - **A `MutationObserver` or `ResizeObserver`** set up in the page, resolving a promise, waits on DOM and layout changes.
 - **A locator assertion** (`toBeAttached`, `toHaveCount`, `toHaveText`) is fine for a DOM state. Playwright waits on it, and it is the public contract anyway.
 
-A timeout belongs in a test only as a *failure bound* on an awaited event, never as the synchronization itself. Asserting that something does *not* happen is the one place a bounded wait is unavoidable. Bound it by an event where you can, for example by waiting for the next render to settle before asserting there was no error.
+Timeouts bound an awaited event and report the state observed at the deadline. For an absence assertion, wait for the operation that would have produced the unwanted effect. Await the outer viewer's resize delivery while its page box is hidden, then inspect the PDF event log. Await a replacement paint or teardown before checking for an asynchronous error. The layout model's elapsed waits are scenario inputs that exercise persistent hiding and varied action timing.
 
 **Isolate what a test clicks from layout it does not own.** `viewer.html` also hosts `doc-1` and the Office iframe, and either can still be laying out when a test starts. A probe appended below them can move between Playwright's actionability check and the click. That has sent a `next-button` click into the cross-origin Office iframe, and the viewer never saw it. Vanilla, React, and mapped probes share one host prepended to `<body>`. New probes append inside that host, below the probes that are already there.
 
