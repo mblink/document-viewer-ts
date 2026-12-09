@@ -14,6 +14,7 @@ type Mount = {
 declare global {
   interface Window {
     whenMutated: (target: Element, options: MutationObserverInit, ready: () => boolean) => Promise<void>;
+    probeHost: () => HTMLElement;
     probes: Record<string, Probe>;
     mounts: Record<string, Mount>;
     logs: Record<string, number[]>;
@@ -89,7 +90,7 @@ const mountVanilla = (page: Page, id: string) =>
     const viewer = document.createElement('div');
     viewer.id = probeId;
     viewer.dataset.documentUrl = url;
-    document.body.append(viewer);
+    window.probeHost().append(viewer);
     window.mappedTeardowns = [renderDocument(workerSrc)(viewer)];
   }, { url: fixture, probeId: id });
 
@@ -119,6 +120,12 @@ test.describe('pdf viewer', () => {
         } finally {
           observer.disconnect();
         }
+      };
+      const probeHost = document.createElement('div');
+      probeHost.id = 'playwright-probes';
+      window.probeHost = () => {
+        if (!probeHost.isConnected) document.body.prepend(probeHost);
+        return probeHost;
       };
       window.probes = {};
       window.mounts = {};
@@ -344,7 +351,7 @@ test.describe('pdf viewer', () => {
       const div = document.createElement('div');
       div.id = 'probe-3';
       div.dataset.documentUrl = fixtureUrl;
-      document.body.appendChild(div);
+      window.probeHost().append(div);
 
       // Destroy while the document is still loading. Read the DOM after both
       // destruction and the interrupted load have settled.
@@ -369,7 +376,7 @@ test.describe('pdf viewer', () => {
       const div = document.createElement('div');
       div.id = 'probe-2';
       div.dataset.documentUrl = fixtureUrl;
-      document.body.appendChild(div);
+      window.probeHost().append(div);
 
       // What init() does on call and on load, and what StrictMode does on mount.
       renderDocument(workerSrc)(div);
@@ -415,7 +422,7 @@ test.describe('pdf viewer', () => {
       div.className = 'viewer-container';
       div.id = 'probe-5';
       div.setAttribute('data-document-url', '/definitely-not-a-real-document.pdf');
-      document.body.appendChild(div);
+      window.probeHost().append(div);
       renderDocument(workerSrc)(div);
       await window.whenMutated(div, { childList: true }, () => div.querySelector('.error-message') !== null);
       return {
@@ -584,9 +591,7 @@ test.describe('pdf viewer', () => {
         const host = document.createElement('div');
         host.style.display = o.hidden === true ? 'none' : 'block';
         host.appendChild(div);
-        // Prepended so the example's own viewers, which may still be laying
-        // out, sit below the probe and cannot move it under a click.
-        document.body.prepend(host);
+        window.probeHost().append(host);
         const reported: number[] = [];
         const snapshots: string[] = [];
         const layers: string[] = [];
@@ -670,7 +675,7 @@ test.describe('pdf viewer', () => {
       page.evaluate(({ fixtureUrl, id: mountId, props: first }) => {
         const { mountViewer, workerSrc } = window.documentViewerHarness;
         const host = document.createElement('div');
-        document.body.appendChild(host);
+        window.probeHost().append(host);
         const toProps = (p: ReactProps) => {
           const reports = window.logs[p.log] ??= [];
           const snapshots = window.snaps[p.log] ??= [];
@@ -1236,7 +1241,7 @@ test.describe('pdf viewer', () => {
           div.className = 'viewer-container';
           div.id = `mapped-${i}`;
           div.setAttribute('data-document-url', fixtureUrl);
-          document.body.appendChild(div);
+          window.probeHost().append(div);
           return div;
         });
         window.mappedTeardowns = divs.map(renderDocument(workerSrc));

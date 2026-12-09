@@ -24,7 +24,7 @@ The corollary: the tests are slower and more valuable than unit tests. Treat a f
 
 A timeout belongs in a test only as a *failure bound* on an awaited event, never as the synchronization itself. Asserting that something does *not* happen is the one place a bounded wait is unavoidable. Bound it by an event where you can, for example by waiting for the next render to settle before asserting there was no error.
 
-**Isolate what a test clicks from layout it does not own.** `viewer.html` also hosts `doc-1` and the Office iframe, and either can still be laying out when a test starts. A probe appended below them can move between Playwright's actionability check and the click. That has sent a `next-button` click into the cross-origin Office iframe, and the viewer never saw it. `openVanilla` therefore prepends its host to `<body>`, so nothing above the probe can change size.
+**Isolate what a test clicks from layout it does not own.** `viewer.html` also hosts `doc-1` and the Office iframe, and either can still be laying out when a test starts. A probe appended below them can move between Playwright's actionability check and the click. That has sent a `next-button` click into the cross-origin Office iframe, and the viewer never saw it. Vanilla, React, and mapped probes share one host prepended to `<body>`. New probes append inside that host, below the probes that are already there.
 
 ## The negative control — non-negotiable for race and leak tests
 
