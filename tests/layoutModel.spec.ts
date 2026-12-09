@@ -68,12 +68,13 @@ const scenarioArb = (numPages: number): fc.Arbitrary<Scenario> => {
   const raceAt = (p: Point, page: number): fc.Arbitrary<Action> =>
     fc.tuple(level, hops, fc.constantFrom<'hide-first' | 'release-first' | 'goto'>('hide-first', 'release-first', 'goto'))
       .map(([l, n, order]): Action => ({ kind: 'race', level: l, point: p, page, hops: n, order }));
+  // Standalone waits intentionally vary the overlap of randomized actions.
   // A pdf call held at the page the viewer is sent to, some unrelated actions
   // while the render waits there, then a release racing a layout change.
   const held = fc.tuple(point, inRange).chain(([p, page]) =>
     fc.tuple(fc.array(action, { maxLength: 3 }), raceAt(p, page), fc.array(action, { maxLength: 3 }))
       .map(([between, r, after]): ReadonlyArray<Action> => {
-        const lead: ReadonlyArray<Action> = [{ kind: 'hold', point: p, page }, { kind: 'goTo', page }, { kind: 'wait', ms: 250 }];
+        const lead: ReadonlyArray<Action> = [{ kind: 'hold', point: p, page }, { kind: 'goTo', page }, { kind: 'reached', point: p, page }];
         return [...lead, ...between, r, ...after];
       }));
   return fc.record({
@@ -110,53 +111,52 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = (() => {
   const reached = (point: Point, page: number): Action => ({ kind: 'reached', point, page });
   const painted = (page: number): Action => ({ kind: 'painted', page });
   const pageInput: Action = { kind: 'pageInput' };
-  const settle = wait(250);
   return [
-    vanilla(['delivered:render:1:visible@a1', 'hide:container@a2', 'show:container@a4'], [painted(1), hide('container'), wait(200), show('container'), settle]),
-    vanilla(['delivered:render:1:visible@a1', 'hide:page@a2', 'show:page@a4'], [painted(1), hide('page'), wait(200), show('page'), settle]),
-    react(['hide:wrapper@a1', 'show:wrapper@a3'], [hide('wrapper'), wait(200), show('wrapper'), settle]),
+    vanilla(['delivered:render:1:visible@a1', 'hide:container@a2', 'show:container@a4'], [painted(1), hide('container'), wait(200), show('container')]),
+    vanilla(['delivered:render:1:visible@a1', 'hide:page@a2', 'show:page@a4'], [painted(1), hide('page'), wait(200), show('page')]),
+    react(['hide:wrapper@a1', 'show:wrapper@a3'], [hide('wrapper'), wait(200), show('wrapper')]),
     ...points.map((point) => vanilla(
       [`ready:${point}:2@hold#1`, 'goTo:3@a4'],
-      [hold(point, 2), goTo(2), reached(point, 2), goTo(3), release(point, 3), release(point, 2), settle],
+      [hold(point, 2), goTo(2), reached(point, 2), goTo(3), release(point, 3), release(point, 2)],
     )),
     react(
       ['ready:getTextContent:3@hold#1', 'hide:page@a4', 'show:page@a6'],
-      [hold('getTextContent', 3), goTo(3), reached('getTextContent', 3), hide('page'), wait(120), show('page'), release('getTextContent', 3), settle],
+      [hold('getTextContent', 3), goTo(3), reached('getTextContent', 3), hide('page'), wait(120), show('page'), release('getTextContent', 3)],
     ),
     ...(['pageHeight', 'pageWidth'] as const).flatMap((axis) =>
       points.map((point) =>
         vanilla(
           [`ready:${point}:2@hold#1`, `hide:${axis}@a4`, `delivered:${point}:2:collapsed@hold#1`, `show:${axis}@a7`],
-          [hold(point, 2), goTo(2), reached(point, 2), hide(axis), release(point, 2), hop(21), show(axis), settle],
+          [hold(point, 2), goTo(2), reached(point, 2), hide(axis), release(point, 2), hop(21), show(axis)],
         ))),
     ...[1, 3, 8].map((n) =>
       vanilla(
         ['ready:getTextContent:1@hold#1', 'delivered:getTextContent:1:visible@hold#1', 'hide:page@a5', 'show:page@a7'],
-        [hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page'), settle],
+        [hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('page'), wait(120), show('page')],
       )),
     ...[1, 3].map((n) =>
       react(
         ['ready:getTextContent:1@hold#1', 'delivered:getTextContent:1:visible@hold#1', 'hide:pageHeight@a5', 'show:pageHeight@a7'],
-        [hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight'), settle],
+        [hold('getTextContent', 1), reached('getTextContent', 1), release('getTextContent', 1), hop(n), hide('pageHeight'), wait(120), show('pageHeight')],
       )),
-    vanilla(['delivered:render:1:visible@a1', ...consumerSteps('page', 'cb#1')], [painted(1), consumer('page'), settle]),
-    vanilla(['delivered:render:1:visible@a1', ...consumerSteps('host', 'cb#1')], [painted(1), consumer('host'), settle]),
-    react([...consumerSteps('page', 'cb#1'), 'hide:wrapper@a2', 'show:wrapper@a4'], [consumer('page'), hide('wrapper'), wait(120), show('wrapper'), settle]),
+    vanilla(['delivered:render:1:visible@a1', ...consumerSteps('page', 'cb#1')], [painted(1), consumer('page')]),
+    vanilla(['delivered:render:1:visible@a1', ...consumerSteps('host', 'cb#1')], [painted(1), consumer('host')]),
+    react([...consumerSteps('page', 'cb#1'), 'hide:wrapper@a2', 'show:wrapper@a4'], [consumer('page'), hide('wrapper'), wait(120), show('wrapper')]),
     vanilla(
       ['ready:getTextContent:2@hold#1', ...consumerSteps('page', 'cb#1'), 'hide:wrapper@a5', 'consumer:page:guarded@a5', 'held:wrapper@a5', 'show:wrapper@a5'],
-      [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }, settle],
+      [hold('getTextContent', 2), goTo(2), reached('getTextContent', 2), consumer('page'), { kind: 'race', level: 'wrapper', point: 'getTextContent', page: 2, hops: 0, order: 'release-first' }],
     ),
-    vanilla(['css:width60@a1', 'goTo:2@a3'], [css('width60'), pageInput, goTo(2), settle]),
-    vanilla(['css:contentSized@a1', 'zoom:300@a3'], [css('contentSized'), wait(250), zoom(300), settle]),
-    vanilla(['css:canvasMaxWidth0@a1', 'goTo:2@a3'], [css('canvasMaxWidth0'), pageInput, goTo(2), settle]),
-    react(['css:inheritedProps@a1', 'goTo:2@a3'], [css('inheritedProps'), pageInput, goTo(2), settle]),
+    vanilla(['css:width60@a1', 'goTo:2@a3'], [css('width60'), pageInput, goTo(2)]),
+    vanilla(['css:contentSized@a1', 'zoom:300@a3'], [css('contentSized'), pageInput, zoom(300)]),
+    vanilla(['css:canvasMaxWidth0@a1', 'goTo:2@a3'], [css('canvasMaxWidth0'), pageInput, goTo(2)]),
+    react(['css:inheritedProps@a1', 'goTo:2@a3'], [css('inheritedProps'), pageInput, goTo(2)]),
     vanilla(
       ['css:inheritedProps@a1', 'css:contentSized@a2', 'css:canvasMaxWidth0@a3', 'zoom:50@a5'],
-      [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), wait(250), zoom(50), settle],
+      [css('inheritedProps'), css('contentSized'), css('canvasMaxWidth0'), pageInput, zoom(50)],
     ),
     react(
       ['css:width60@a2', 'ready:render:2@hold#1', 'hide:container@a5', 'show:container@a7', 'delivered:render:2:visible@hold#1'],
-      [hold('render', 2), css('width60'), goTo(2), reached('render', 2), hide('container'), release('render', 2), show('container'), settle],
+      [hold('render', 2), css('width60'), goTo(2), reached('render', 2), hide('container'), release('render', 2), show('container'), { kind: 'delivered', point: 'render', page: 2 }],
     ),
   ];
 })();
@@ -164,13 +164,14 @@ const exampleScenarios: ReadonlyArray<FixedScenario> = (() => {
 // Boxes whose bitmap passes pdf.js's size cap at 2x, so the clamp itself is
 // checked on every run.
 const cappedScenarios: ReadonlyArray<CappedScenario> = [
-  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['zoom:400@a2'], actions: [{ kind: 'wait', ms: 250 }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }] },
-  { mode: 'react', initial: 2, mustCap: true, declared: ['css:contentSized@a1', 'zoom:400@a2', 'goTo:3@a4'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'wait', ms: 250 }, { kind: 'goTo', page: 3 }, { kind: 'wait', ms: 250 }] },
-  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['width:900@a1', 'zoom:200@a2'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }, { kind: 'wait', ms: 250 }] },
+  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['zoom:400@a2'], actions: [{ kind: 'pageInput' }, { kind: 'zoom', percent: 400, wait: true }] },
+  { mode: 'react', initial: 2, mustCap: true, declared: ['css:contentSized@a1', 'zoom:400@a2', 'goTo:3@a4'], actions: [{ kind: 'css', rule: 'contentSized', on: true }, { kind: 'zoom', percent: 400, wait: true }, { kind: 'painted', page: 2 }, { kind: 'goTo', page: 3 }] },
+  { mode: 'vanilla', initial: undefined, mustCap: true, declared: ['width:900@a1', 'zoom:200@a2'], actions: [{ kind: 'width', px: 900 }, { kind: 'zoom', percent: 200, wait: true }] },
 ];
 
 const describeAction = (a: Action): string => {
   switch (a.kind) {
+    case 'delivered': return 'wait for ' + a.point + '(' + a.page + ') to reach the viewer';
     case 'wait': return `wait ${a.ms}ms`;
     case 'hop': return `let ${a.n} microtask ticks pass`;
     case 'goTo': return `goToPage(${a.page})`;
@@ -250,7 +251,7 @@ for (const scale of perDpr) {
     const fixedScenarios = scale === 1 ? exampleScenarios : cappedScenarios;
     test('the fixed scenarios end displaying the requested page', async ({ page }) => {
       test.setTimeout(Math.max(60000, fixedScenarios.length * 12000));
-            const fixed = await fixtureOnce();
+      const fixed = await fixtureOnce();
       await openHarness(page, fixed);
       const errors = collectErrors(page);
       const failures: string[] = [];
