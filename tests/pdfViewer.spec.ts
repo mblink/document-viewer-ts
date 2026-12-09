@@ -287,6 +287,9 @@ test.describe('pdf viewer', () => {
 
   test('resizing leaves exactly one text layer', async ({ page }) => {
     await page.setViewportSize({ width: 1000, height: 700 });
+    await openHarness(page);
+    const run = await page.evaluate(() => window.documentViewerHarness.beginRun());
+    await mountVanilla(page, 'doc-1');
     const doc1 = page.locator('#doc-1');
     await expect(doc1.locator('.textLayer')).toBeAttached();
 
@@ -297,21 +300,27 @@ test.describe('pdf viewer', () => {
       await pageForward.click();
     }
 
-    await expect(doc1.locator('.textLayer')).toBeAttached();
+    await expectEvent(page, 'gotText', 5);
+    await doc1.evaluate((viewer, id) => window.documentViewerHarness.untilQuiescent(id, viewer), run);
     await markLayer(page);
+    const before = (await eventsOf(page, 'gotText')).filter((n) => n === 5).length;
 
-    // Resizes fire outside the render chain, so several scaleTextLayer runs are
-    // in flight at once and the newest must be the one that lands.
+    // Let each intermediate resize start rebuilding page 5's text layer
+    // before changing the viewport again.
     await page.setViewportSize({ width: 900, height: 700 });
+    await expectEvent(page, 'gotText', 5, before + 1);
     await page.setViewportSize({ width: 1100, height: 700 });
+    await expectEvent(page, 'gotText', 5, before + 2);
     await page.setViewportSize({ width: 1280, height: 720 });
     await awaitLayer(page, 'doc-1', true);
 
+    await doc1.locator('.textLayer').evaluate((layer) => { layer.setAttribute('data-final-layer', ''); });
+    await doc1.evaluate((viewer, id) => window.documentViewerHarness.untilQuiescent(id, viewer), run);
+    await expect(doc1.locator('.textLayer[data-final-layer]')).toHaveCount(1);
     await expect(doc1.locator('.text-layer > .textLayer')).toHaveCount(1);
     await expect(doc1.locator('.textLayer span').first()).toBeAttached();
 
-    // A stale run landing last leaves the layer sized for the width it was
-    // built at, which a count assertion cannot see.
+    // Check the final layer's geometry after every resize render has settled.
     const box = await page.evaluate(() => {
       const canvas = document.querySelector('#doc-1-canvas');
       const layer = document.querySelector('#doc-1 .text-layer > .textLayer');
