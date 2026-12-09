@@ -958,19 +958,16 @@ test.describe('pdf viewer', () => {
 
         // Only microtasks separate hiding from revealing, so no frame, and no
         // resize notification, falls between them.
-        const heardWhileHidden = await page.evaluate(async () => {
+        await page.evaluate(async () => {
           const host = document.getElementById('p20')?.parentElement;
-          if (!host) return false;
+          if (!host) throw new Error('Missing p20 viewer host');
           host.style.display = 'none';
           window.releases['getTextContent:2']?.();
           await window.documentViewerHarness.untilPdfEvent((e) => e.kind === 'gotText' && e.page === 2, 'gotText for page 2');
           const canvas = host.querySelector('canvas')!;
           await window.whenMutated(canvas, { attributes: true, attributeFilter: ['width'] }, () => canvas.width === 0);
-          const received = getComputedStyle(host).display === 'none';
           host.style.display = 'block';
-          return received;
         });
-        expect(heardWhileHidden).toBe(true);
 
         await expectReported(page, 'p20', [1, 2]);
         await expectText(page, 'p20', 2);
