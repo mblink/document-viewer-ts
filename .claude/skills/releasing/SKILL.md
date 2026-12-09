@@ -1,6 +1,6 @@
 ---
 name: releasing
-description: Publishing this package and what changing it does to consumers — entry points, the -legacy version scheme, peer dependencies, required consumer wiring, and how BondLink consumes it via a yarn patch. Use when versioning, publishing, or changing anything in the public surface.
+description: Publishing this package and what changing it does to consumers — entry points, versioning, peer dependencies, required consumer wiring, and how BondLink consumes it via a yarn patch. Use when versioning, publishing, or changing anything in the public surface.
 ---
 
 # Releasing
@@ -35,7 +35,7 @@ and confirm every path named in `main`/`module`/`types` is present.
 
 ## Versioning
 
-- The **`-legacy` suffix** is not a prerelease tag in spirit — it records that this build targets pdf.js's **legacy** bundle (`pdfjs-dist/legacy/build/pdf.mjs`). Keep it.
+- **Plain semver, no suffix.** Releases up to 2.1.0 carried a `-legacy` suffix to record that the build targets pdf.js's legacy bundle (`pdfjs-dist/legacy/build/pdf.mjs`). It was dropped at 3.0.0: npm reads any `-suffix` as a prerelease, which needed a `publishConfig.tag` workaround to publish and made caret ranges skip it. The build still targets the legacy bundle, and the consumer wiring below and the README say so. Don't bring the suffix back.
 - Bump **major** for: a renamed or removed export, a renamed CSS class, a changed teardown contract, a raised `pdfjs-dist` peer floor, or a raised `engines.node`.
 - `peerDependencies`: `pdfjs-dist >= 6.0.0` is **required**; `react` / `react-dom` are **optional**. Raising the pdf.js floor is a breaking change for consumers even when no signature moves.
 
@@ -53,9 +53,9 @@ Then publish with:
 npm run release           # check the git tag, npm whoami || npm login, then npm publish
 ```
 
-- **`publishConfig.tag` is `latest`** because npm 11 treats the `-legacy` suffix as a prerelease and refuses to publish one without a tag ("You must specify a tag using --tag"). Every release has gone out as `latest`; keep it that way.
+- **Every release goes out as `latest`**, npm's default for a plain version. A version with a `-suffix` is a prerelease to npm 11, which refuses to publish it without `--tag`. That's one more reason the version has no suffix.
 - **`npm publish` never prompts for login.** Unauthenticated, it fails with a misleading `E404 Not Found - PUT`. `release` checks `npm whoami` first and runs `npm login` if needed.
-- **A git tag for the version must exist on `origin` and point at HEAD.** npm checks nothing about git, so `scripts/check-release-tag.mjs` refuses otherwise. Tags have been written both bare (`2.0.0-legacy`) and `v`-prefixed (`v2.1.0-legacy`); either passes. Tag and push before releasing: `git tag v<version> && git push origin v<version>`.
+- **A git tag for the version must exist on `origin` and point at HEAD.** npm checks nothing about git, so `scripts/check-release-tag.mjs` refuses otherwise. Tags have been written both bare (`2.0.0-legacy`) and `v`-prefixed (`v2.1.0-legacy`); either passes. Use `v<version>` (e.g. `v3.0.0`). Tag and push before releasing: `git tag v<version> && git push origin v<version>`.
 - The script is `release`, not `publish`: `publish` is an npm lifecycle hook that runs *after* publishing, so naming it that would recurse.
 
 ## What consumers must do
@@ -91,7 +91,7 @@ cat dist/es2020/base.d.ts
 
 - [ ] `npm run prepublishOnly` green
 - [ ] Every path in `main` / `module` / `types` exists under `dist/`
-- [ ] Version bumped correctly, `-legacy` suffix kept
+- [ ] Version bumped correctly (plain semver, no suffix)
 - [ ] `README.md` updated if consumer wiring changed
 - [ ] Renamed CSS classes reflected in `styles/styles.css` and the specs (`conventions`)
 - [ ] Peer floors reviewed — a raised floor is a major bump

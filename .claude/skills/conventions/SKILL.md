@@ -49,7 +49,7 @@ Three edges in this repo have no type-level connection. Changing one side silent
 
 ## React is optional
 
-`react` / `react-dom` are **optional** peer dependencies. Nothing outside `src/Viewer.tsx` may import React — a stray import breaks every vanilla-JS consumer at bundle time. `pdfjs-dist` is a required peer (`>=6.0.0`); imports come from the **legacy** build (`pdfjs-dist/legacy/build/pdf.mjs`), which is why the package version carries a `-legacy` suffix.
+`react` / `react-dom` are **optional** peer dependencies. Nothing outside `src/Viewer.tsx` may import React — a stray import breaks every vanilla-JS consumer at bundle time. `pdfjs-dist` is a required peer (`>=6.0.0`); imports come from the **legacy** build (`pdfjs-dist/legacy/build/pdf.mjs`).
 
 ## Comments
 

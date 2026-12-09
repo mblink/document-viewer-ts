@@ -13,6 +13,19 @@ Everything worth testing here is browser behavior: canvas rendering, layout-depe
 
 The corollary: the tests are slower and more valuable than unit tests. Treat a flaky one as a real signal, not a nuisance to retry away.
 
+## Wait on events, never on time
+
+**A test never depends on a timeout or on polling when it could await an event hook or callback instead.** `waitForTimeout`, `window.wait`, `settle` and `expect.poll` race the thing they wait for: they pass when the machine is fast and flake when it is not, and a pass says nothing about why it happened. The viewer and the harness expose signals for everything a test needs to know:
+
+- **`onPageChange`** fires only after a page is displayed with its text layer in the DOM. Resolve a promise from it in the page and await that, then read the text layer directly. The report is the synchronization, so the text layer needs no poll.
+- **The harness hooks** (`hold`, `pdfEvents`, `afterRenderSettles`; see below) pin and observe pdf.js steps.
+- **A `MutationObserver` or `ResizeObserver`** set up in the page, resolving a promise, waits on DOM and layout changes.
+- **A locator assertion** (`toBeAttached`, `toHaveCount`, `toHaveText`) is fine for a DOM state. Playwright waits on it, and it is the public contract anyway.
+
+A timeout belongs in a test only as a *failure bound* on an awaited event, never as the synchronization itself. Asserting that something does *not* happen is the one place a bounded wait is unavoidable. Bound it by an event where you can, for example by waiting for the next render to settle before asserting there was no error.
+
+**Isolate what a test clicks from layout it does not own.** `viewer.html` also hosts `doc-1` and the Office iframe, and either can still be laying out when a test starts. A probe appended below them can move between Playwright's actionability check and the click. That has sent a `next-button` click into the cross-origin Office iframe, and the viewer never saw it. `openVanilla` therefore prepends its host to `<body>`, so nothing above the probe can change size.
+
 ## The negative control — non-negotiable for race and leak tests
 
 **A regression test for a race is worthless until you have watched it fail.** These tests can pass for reasons unrelated to the fix, and a green suite then certifies nothing.
@@ -175,7 +188,7 @@ Notes: browsers are not vendored (`npx playwright install` first); the fixture P
 ## Anti-patterns
 
 - A race test added without running the negative control
-- `waitForTimeout` used as a fix for flakiness rather than to let async rejections settle
+- `waitForTimeout`, `window.wait` or `expect.poll` where an event hook or callback exists (see "Wait on events, never on time")
 - Asserting `toBeAttached()` where the bug is duplication — use `toHaveCount`
 - Awaiting each interaction in a test whose whole point is overlap
 - Mocking pdf.js
