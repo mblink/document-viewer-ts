@@ -157,11 +157,6 @@ div.document-viewer-ts.viewer-container {
   justify-content: center;
 }
 
-.document-viewer-ts embed.txt-embed {
-  height: 65vh;
-  width: 100%;
-}
-
 .document-viewer-ts .viewer-controls input::-webkit-outer-spin-button,
 .document-viewer-ts .viewer-controls input::-webkit-inner-spin-button {
   -webkit-appearance: none;

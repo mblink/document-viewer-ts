@@ -678,13 +678,6 @@ const renderDocx = (containerDiv: Element, documentUrl: string) => {
   containerDiv.appendChild(microsoftViewer);
 };
 
-const renderTxt = (containerDiv: Element, documentUrl: string) => {
-  const embed = document.createElement('embed');
-  embed.className = 'txt-embed';
-  embed.setAttribute('src', documentUrl);
-  containerDiv.appendChild(embed);
-};
-
 const renderErrorMessage = (containerDiv: Element) => (errorMessage: string) => {
   const errorDiv = document.createElement('div');
   errorDiv.className = 'error-message';
@@ -719,9 +712,6 @@ const renderDocumentIn = (workerSrc: string, options: ViewerOptions) => (contain
       case 'doc': case 'docx': case 'ppt': case 'pptx': case 'xls': case 'xlsx': case 'xlt': case 'xlsm': case 'xlw': case 'pps': case 'ppxs': case 'ppsm': case 'sldx': case 'sldm':
         renderDocx(containerDiv, documentUrl);
         return noop;
-      case 'txt':
-        renderTxt(containerDiv, documentUrl);
-        return noop;
       default:
         throw new Error('This file type is not supported for viewing in a web browser. Please click the “Download” button to view this document.');
     }
@@ -740,7 +730,7 @@ export const renderDocumentWith = (workerSrc: string, options: ViewerOptions) =>
     if (teardowns.get(containerDiv) !== teardown) return;
     teardowns.delete(containerDiv);
     destroy();
-    // Only the pdf path owns a destroy; the iframe, embed and error renderers
+    // Only the pdf path owns a destroy; the iframe and error renderers
     // append straight to the container and would otherwise outlive teardown.
     containerDiv.replaceChildren();
   };

@@ -1184,3 +1184,30 @@ test.describe('pdf viewer', () => {
     });
   });
 });
+
+test.describe('unsupported file types', () => {
+  for (const url of ['/notes.txt', '/page.html', '/image.svg?v=1']) {
+    test(`${url} is not displayed and asks the user to download it`, async ({ page }) => {
+      const requested: string[] = [];
+      page.on('request', (r) => requested.push(new URL(r.url()).pathname));
+      await page.goto('./viewer.html');
+      const result = await page.evaluate((documentUrl) => {
+        const { renderDocument, workerSrc } = window.documentViewerHarness;
+        const div = document.createElement('div');
+        div.className = 'viewer-container';
+        div.id = 'probe-unsupported';
+        div.setAttribute('data-document-url', documentUrl);
+        document.body.appendChild(div);
+        renderDocument(workerSrc)(div);
+        return {
+          message: div.querySelector('.error-message')?.textContent ?? '',
+          rendered: div.querySelectorAll('embed, object, iframe, canvas').length,
+        };
+      }, url);
+
+      expect(result.message).toMatch(/not supported for viewing/);
+      expect(result.rendered).toBe(0);
+      expect(requested).not.toContain(new URL(url, 'https://x').pathname);
+    });
+  }
+});

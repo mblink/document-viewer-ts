@@ -58,7 +58,6 @@ The single contract between all layers is a container element carrying `class="v
 |---|---|---|
 | `pdf` | `renderPDF` | pdf.js into a `<canvas>` plus a positioned text layer |
 | `doc(x)`, `ppt(x)`, `xls(x)`, and friends | `renderDocx` | iframe to `view.officeapps.live.com` (external service — the document URL must be publicly reachable) |
-| `txt` | `renderTxt` | `<embed>` |
 | anything else | `renderErrorMessage` | inline error div |
 
 ### Lifecycle — the part that is easy to get wrong
@@ -81,7 +80,7 @@ Every render owns resources that must be released, and several past bugs came fr
 
 ## CSS coupling
 
-`styles/styles.css` is keyed entirely to class names that `base.ts` assigns at runtime (`wrapper`, `canvas-container`, `page-container`, `text-layer`, `viewer-controls`, `page-number-input`, `zoom-select`, `lds-ring`, `error-message`, `txt-embed`), scoped under `.document-viewer-ts`, plus pdf.js's own `.textLayer` classes. **Renaming a class in `base.ts` requires updating `styles.css` and `tests/pdfViewer.spec.ts`**, which asserts on those same class names. The stylesheet is not built or bundled — it is published verbatim and imported by consumers.
+`styles/styles.css` is keyed entirely to class names that `base.ts` assigns at runtime (`wrapper`, `canvas-container`, `page-container`, `text-layer`, `viewer-controls`, `page-number-input`, `zoom-select`, `lds-ring`, `error-message`), scoped under `.document-viewer-ts`, plus pdf.js's own `.textLayer` classes. **Renaming a class in `base.ts` requires updating `styles.css` and `tests/pdfViewer.spec.ts`**, which asserts on those same class names. The stylesheet is not built or bundled — it is published verbatim and imported by consumers.
 
 ## Testing setup
 
