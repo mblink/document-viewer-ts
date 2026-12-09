@@ -75,7 +75,7 @@ Wherever you want to include a document viewer in the HTML, include a `<div />` 
   <head>
     <meta charset="UTF-8">
     <script src="./index.js"></script>
-    <link rel="stylesheet" href="../node_modules/document-viewer-ts/styles/styles.css"></link>
+    <link rel="stylesheet" href="../node_modules/document-viewer-ts/styles/styles.css">
   </head>
   <body>
     <div class="viewer-container" id="doc-1" data-document-url="https://raw.githubusercontent.com/mozilla/pdf.js/ba2edeae/web/compressed.tracemonkey-pldi-09.pdf"></div>
