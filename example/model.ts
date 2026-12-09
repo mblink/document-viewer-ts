@@ -661,8 +661,14 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   await frame();
   if (life.torn) await teardownDone;
   else await until('the final bitmap, layer and page report to agree', () => stateChecks().length === 0, 3500);
-  await frame();
-  await frame();
+  // The correct page can already be visible while an older worker result
+  // or detached text layer is still pending. Drain that work before reading
+  // the final state, including results released by cleanup.
+  try {
+    await h.untilQuiescent(runId, host);
+  } catch (error) {
+    unreached.push(String(error));
+  }
   const out = [...stateChecks(), ...unreached, ...missing];
   const events = ownEvents();
   const bad = events.filter((e) => e.hidden && (e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText'));

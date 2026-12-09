@@ -1,5 +1,5 @@
 import { type ComponentProps, Fragment, createElement, startTransition, useLayoutEffect } from 'react';
-import { GlobalWorkerOptions, type PDFDocumentLoadingTask, type PDFDocumentProxy, type PDFPageProxy, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { GlobalWorkerOptions, type PDFDocumentLoadingTask, type PDFDocumentProxy, type PDFPageProxy, TextLayer, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { type Outcome, type ScenarioInput, runScenario } from './model.js';
 import { Viewer, goToPage, init, renderDocument, renderDocumentWith } from '../dist/es2020/index.js';
 import type { RenderTask } from 'pdfjs-dist/types/src/display/api';
@@ -36,6 +36,7 @@ export type PdfHarness = {
   renderDocument: typeof renderDocument;
   pdfEvents: () => ReadonlyArray<PdfEvent>;
   untilPdfEvent: (matches: (event: PdfEvent) => boolean, description: string, occurrence?: number) => Promise<void>;
+  untilQuiescent: (run: number, viewer: Element) => Promise<void>;
   withEventDeadline: <T>(event: Promise<T>, describe: () => string) => Promise<T>;
   watchPdfEvents: (listener: (event: PdfEvent) => void) => () => void;
   renderDocumentWith: typeof renderDocumentWith;
@@ -110,6 +111,7 @@ const listeners = new Set<(event: PdfEvent) => void>();
 const record = (kind: PdfEvent['kind'], page: number, held: Held | undefined, run: number): void => {
   const event: PdfEvent = { kind, page, hidden: boxesHidden(), hold: held?.id, run };
   events.push(event);
+  workFor(run).revision += 1;
   listeners.forEach((listener) => { listener(event); });
 };
 
@@ -172,6 +174,79 @@ const afterPdfTeardown = async <T>(action: () => T): Promise<T> => {
 
 type Held = { readonly id: HoldId | undefined; readonly gate: Promise<void> };
 const runs = { current: 0 };
+type PdfWork = {
+  revision: number;
+  readonly pending: Set<{ readonly operation: string }>;
+  readonly idleListeners: Set<() => void>;
+};
+
+const workByRun = new Map<number, PdfWork>();
+
+const workFor = (run: number): PdfWork => {
+  const existing = workByRun.get(run);
+  if (existing !== undefined) return existing;
+  const work: PdfWork = { revision: 0, pending: new Set(), idleListeners: new Set() };
+  workByRun.set(run, work);
+  return work;
+};
+
+const startWork = (run: number, operation: string): (() => void) => {
+  const work = workFor(run);
+  const call = { operation };
+  work.pending.add(call);
+  work.revision += 1;
+  return () => {
+    work.pending.delete(call);
+    work.revision += 1;
+    if (work.pending.size === 0) work.idleListeners.forEach((listener) => { listener(); });
+  };
+};
+
+const track = <T>(promise: Promise<T>, run: number, operation: string): void => {
+  const finish = startWork(run, operation);
+  promise.then(finish, finish);
+};
+
+// Observe a layout opportunity after the last operation settles. A frame
+// callback runs before that frame's resize delivery, so read on the following
+// frame. Any PDF activity or viewer mutation moves the checkpoint forward.
+const untilQuiescent = async (run: number, viewer: Element): Promise<void> => {
+  const work = workFor(run);
+  let mutations = 0;
+  const observer = new MutationObserver((records) => { mutations += records.length; });
+  observer.observe(viewer, { attributes: true, childList: true, subtree: true });
+
+  let frame: number | undefined;
+  let resolveQuiet: () => void = noop;
+  const quiet = new Promise<void>((resolve) => { resolveQuiet = resolve; });
+  const afterIdle = () => {
+    if (work.pending.size > 0 || frame !== undefined) return;
+    const revision = work.revision;
+    const before = mutations + observer.takeRecords().length;
+    mutations = before;
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        mutations += observer.takeRecords().length;
+        if (work.pending.size === 0 && work.revision === revision && mutations === before) resolveQuiet();
+        else afterIdle();
+      });
+    });
+  };
+  work.idleListeners.add(afterIdle);
+  afterIdle();
+  try {
+    await withEventDeadline(quiet, () =>
+      'Expected PDF run ' + run + ' to become quiescent. Pending: ' +
+      JSON.stringify(Array.from(work.pending, (call) => call.operation)) +
+      '. Recent events: ' + JSON.stringify(events.filter((event) => event.run === run).slice(-10)));
+  } finally {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    work.idleListeners.delete(afterIdle);
+    observer.disconnect();
+  }
+};
+
 const beginRun = (): number => {
   runs.current += 1;
   return runs.current;
@@ -213,6 +288,7 @@ const afterRenderSettles = (page: number, run: () => void): void => {
 const instrumentRender = (task: RenderTask, page: number, held: Held | undefined, run: number): void => {
   const gate = held?.gate;
   const real = task.promise;
+  track(real, run, 'paint for page ' + page);
   real.then(() => { record('paintReady', page, held, run); }, noop);
   const cancelled = { value: false };
   const cancelReal = task.cancel.bind(task);
@@ -229,6 +305,7 @@ const instrumentRender = (task: RenderTask, page: number, held: Held | undefined
     });
   Object.defineProperty(task, 'promise', { value: promise });
   settledRenders.set(page, promise);
+  if (gate !== undefined) track(promise, run, 'held paint delivery for page ' + page);
   promise.then(() => { record('painted', page, held, run); }, noop);
 };
 
@@ -276,12 +353,17 @@ const installHooks = async (): Promise<void> => {
   docProto.getPage = async function (pageNumber: number) {
     const run = runs.current;
     const held = holds.get(holdKey('getPage', pageNumber));
-    record('getPage', pageNumber, held, run);
-    const pdfPage = await originalGetPage.call(this, pageNumber);
-    record('pageReady', pageNumber, held, run);
-    await held?.gate;
-    record('gotPage', pageNumber, held, run);
-    return pdfPage;
+    const finish = startWork(run, 'getPage for page ' + pageNumber);
+    try {
+      record('getPage', pageNumber, held, run);
+      const pdfPage = await originalGetPage.call(this, pageNumber);
+      record('pageReady', pageNumber, held, run);
+      await held?.gate;
+      record('gotPage', pageNumber, held, run);
+      return pdfPage;
+    } finally {
+      finish();
+    }
   };
 
   // The call runs at once and only its result is held, so a released call
@@ -292,12 +374,25 @@ const installHooks = async (): Promise<void> => {
   pageProto.getTextContent = async function (params?: Parameters<PDFPageProxy['getTextContent']>[0]) {
     const run = runs.current;
     const held = holds.get(holdKey('getTextContent', this.pageNumber));
-    record('getText', this.pageNumber, held, run);
-    const content = await originalGetTextContent.call(this, params);
-    record('textReady', this.pageNumber, held, run);
-    await held?.gate;
-    record('gotText', this.pageNumber, held, run);
-    return content;
+    const finish = startWork(run, 'getTextContent for page ' + this.pageNumber);
+    try {
+      record('getText', this.pageNumber, held, run);
+      const content = await originalGetTextContent.call(this, params);
+      record('textReady', this.pageNumber, held, run);
+      await held?.gate;
+      record('gotText', this.pageNumber, held, run);
+      return content;
+    } finally {
+      finish();
+    }
+  };
+
+  const originalTextLayerRender = TextLayer.prototype.render;
+  TextLayer.prototype.render = function () {
+    const run = runs.current;
+    const done = originalTextLayerRender.call(this);
+    track(done, run, 'text layer');
+    return done;
   };
 
   const originalRender = pageProto.render;
@@ -329,6 +424,7 @@ const pdfHarness: PdfHarness = {
   nextTask,
   pdfEvents: () => events.slice(),
   untilPdfEvent,
+  untilQuiescent,
   watchPdfEvents,
   renderDocument,
   renderDocumentWith,
