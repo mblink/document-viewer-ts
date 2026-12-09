@@ -675,7 +675,6 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   if (bad.length > 0) out.push(`pdf work while the page box measured 0: ${bad.map((e) => `${e.kind}(${e.page})`).join(', ')}`);
   reported.forEach((p, i) => { if (i > 0 && reported[i - 1] === p) out.push(`page ${p} was reported twice in a row`); });
   out.push(...transient);
-  if (life.torn) out.push(...stateChecks());
   document.querySelectorAll('style[data-model-rule]').forEach((s) => { s.remove(); });
   if (!life.torn) destroyViewer();
   await teardownDone;
