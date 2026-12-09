@@ -26,6 +26,7 @@ type MountedViewer = {
 
 export type PdfHarness = {
   afterPdfTeardown: <T>(action: () => T) => Promise<T>;
+  afterViewerResize: (viewer: Element, resize: () => void) => Promise<void>;
   afterRenderSettles: (page: number, run: () => void) => void;
   beginRun: () => number;
   goToPage: typeof goToPage;
@@ -412,10 +413,49 @@ const installHooks = async (): Promise<void> => {
   };
 };
 
+const resizeListeners = new WeakMap<Element, Set<() => void>>();
+
+// The viewer constructs its observer during the synchronous mount. Wrap that
+// callback and signal only when it has processed an entry for the outer viewer.
+const withResizeEvents = <T>(viewer: Element, mount: () => T): T => {
+  const NativeResizeObserver = window.ResizeObserver;
+  window.ResizeObserver = class extends NativeResizeObserver {
+    constructor(callback: ResizeObserverCallback) {
+      super((entries, observer) => {
+        callback(entries, observer);
+        if (entries.some((entry) => entry.target === viewer)) {
+          resizeListeners.get(viewer)?.forEach((listener) => { listener(); });
+        }
+      });
+    }
+  };
+  try {
+    return mount();
+  } finally {
+    window.ResizeObserver = NativeResizeObserver;
+  }
+};
+
+const afterViewerResize = async (viewer: Element, resize: () => void): Promise<void> => {
+  const callbacks = resizeListeners.get(viewer) ?? new Set<() => void>();
+  resizeListeners.set(viewer, callbacks);
+  let resolveResize: () => void = noop;
+  const resized = new Promise<void>((resolve) => { resolveResize = resolve; });
+  callbacks.add(resolveResize);
+  try {
+    resize();
+    await withEventDeadline(resized, () => 'Expected the viewer resize observer to handle ' + viewer.id +
+      '. Observed size: ' + viewer.clientWidth + 'x' + viewer.clientHeight);
+  } finally {
+    callbacks.delete(resolveResize);
+  }
+};
+
 // Every export is reached through the package root, as a consumer would.
 const pdfHarness: PdfHarness = {
   afterPdfTeardown,
   afterRenderSettles,
+  afterViewerResize,
   beginRun,
   goToPage,
   hold,
@@ -426,8 +466,8 @@ const pdfHarness: PdfHarness = {
   untilPdfEvent,
   untilQuiescent,
   watchPdfEvents,
-  renderDocument,
-  renderDocumentWith,
+  renderDocument: (worker) => (viewer) => withResizeEvents(viewer, () => renderDocument(worker)(viewer)),
+  renderDocumentWith: (worker, options) => (viewer) => withResizeEvents(viewer, () => renderDocumentWith(worker, options)(viewer)),
   workerSrc,
   withEventDeadline,
 };
