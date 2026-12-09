@@ -5,7 +5,7 @@ description: Playwright testing patterns for the viewer — negative controls fo
 
 # Playwright Testing
 
-`tests/pdfViewer.spec.ts` is the entire test suite. It drives the **built example** in Chromium, Firefox and WebKit against a real PDF — there are no unit tests, no jsdom, and no mocks.
+`tests/pdfViewer.spec.ts` and `tests/layoutModel.spec.ts` make up the suite. They drive the **built example** in Chromium, Firefox and WebKit against a real PDF — there are no unit tests, no jsdom, and no mocks.
 
 ## Why there are no unit tests
 
@@ -22,9 +22,9 @@ The corollary: the tests are slower and more valuable than unit tests. Treat a f
 - **A `MutationObserver` or `ResizeObserver`** set up in the page, resolving a promise, waits on DOM and layout changes.
 - **A locator assertion** (`toBeAttached`, `toHaveCount`, `toHaveText`) is fine for a DOM state. Playwright waits on it, and it is the public contract anyway.
 
-A timeout belongs in a test only as a *failure bound* on an awaited event, never as the synchronization itself. Asserting that something does *not* happen is the one place a bounded wait is unavoidable. Bound it by an event where you can, for example by waiting for the next render to settle before asserting there was no error.
+Timeouts bound an awaited event and report the state observed at the deadline. For an absence assertion, wait for the operation that would have produced the unwanted effect. For hidden-viewer tests, change the outer viewer's width while its page box remains hidden. Await `afterViewerResize(viewer, resize)`, which resolves after the viewer's own observer processes the outer size change, then inspect the PDF event log. Await a replacement paint or teardown before checking for an asynchronous error. The layout model's elapsed waits are scenario inputs that exercise persistent hiding and varied action timing.
 
-**Isolate what a test clicks from layout it does not own.** `viewer.html` also hosts `doc-1` and the Office iframe, and either can still be laying out when a test starts. A probe appended below them can move between Playwright's actionability check and the click. That has sent a `next-button` click into the cross-origin Office iframe, and the viewer never saw it. `openVanilla` therefore prepends its host to `<body>`, so nothing above the probe can change size.
+**Isolate what a test clicks from layout it does not own.** `viewer.html` also hosts `doc-1` and the Office iframe, and either can still be laying out when a test starts. A probe appended below them can move between Playwright's actionability check and the click. That has sent a `next-button` click into the cross-origin Office iframe, and the viewer never saw it. Vanilla, React, and mapped probes share one host prepended to `<body>`. New probes append inside that host, below the probes that are already there.
 
 ## The negative control — non-negotiable for race and leak tests
 
@@ -60,7 +60,7 @@ await doc1.evaluate((el, n) => {
 pdf.js reports these faults as **async rejections**, which arrive *after* the assertion you were about to make. Reading the error array too early gives you an empty array and a false pass. So:
 
 - Attach listeners **before** the action (`collectErrors` subscribes to `pageerror` and `console` errors).
-- **Let them settle** before asserting absence — the suite's `settle` helper waits 2s.
+- **Await the operation that could surface the error.** For example, wait for the superseded paint to settle and for the replacement layer to attach, or await teardown and the interrupted load.
 - Filter for the specific fault (`sameCanvasError`) rather than asserting no errors at all; unrelated console noise should not fail the suite, and a broad assertion invites someone to weaken it later.
 
 ## Assert the invariant, not the incident
@@ -89,7 +89,11 @@ The shared root cause: **the assertion measures something the code guarantees fo
 
 Not every guard can be covered. A superseded text-layer run landing last under pdf.js 6 has no failing control on geometry: the layer is sized by CSS, so identical geometry results. Content can differ, which is why page-API tests compare text. Say so rather than writing an assertion that merely passes.
 
-The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `beginRun`, `afterRenderSettles`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage`, `getTextContent` or `render` — and observes `render`, `cancel`, `painted`, `gotText` and `cleanup` calls without sleeping. A held `getPage` or `getTextContent` runs at once and holds only its result (recorded as `pageReady` / `textReady`, then `gotPage` / `gotText` on release), so release resumes the viewer within microtasks. A held `render` records `paintReady` when the real paint has finished. A held `render` settles only on release and records a `cancel` that arrives meanwhile. `afterRenderSettles(page, fn)` runs `fn` one microtask after the viewer's own reaction to that render settling, which is how a test lands a navigation between two microtasks of the viewer. To wait for the effect of a released call, wait for its event and then a macrotask (`flush`), not a sleep.
+The pdf.js hooks in `example/example.ts` (`hold`, `pdfEvents`, `beginRun`, `afterRenderSettles`, served by `example/harness.html`) are how a test pins a render at a known step — `getPage`, `getTextContent` or `render` — and observes `render`, `cancel`, `painted`, `gotText` and `cleanup` calls without sleeping. A held `getPage` or `getTextContent` runs at once and holds only its result (recorded as `pageReady` / `textReady`, then `gotPage` / `gotText` on release), so release resumes the viewer within microtasks. A held `render` records `paintReady` when the real paint has finished. A held `render` settles only on release and records a `cancel` that arrives meanwhile. `afterRenderSettles(page, fn)` runs `fn` one microtask after the viewer's own reaction to that render settling, which is how a test lands a navigation between two microtasks of the viewer. Use `untilPdfEvent(predicate, description, occurrence?)` to await a recorded PDF event. It checks the existing log and subscribes via `watchPdfEvents` if the event has yet to arrive. Match the run and hold IDs when a page hosts multiple model scenarios. The description identifies the expected event in the 20-second failure message. The optional occurrence distinguishes repeated calls in the same test. When an assertion needs the continuations of a released call to finish, await its delivery and then `nextTask()` to cross the microtask checkpoint. The harness uses `MessageChannel` so the same hook can resume a model action after an observer delivery.
+
+Use `afterPdfTeardown(action)` around the synchronous action that starts teardown. It awaits the PDF loading task's worker destruction and the load promise's settlement, including an interrupted load. A call that initiates no PDF teardown fails immediately.
+
+Use `untilQuiescent(run, viewer)` before asserting the final state when a stale completion could still land. It drains the run's page fetches, paint promises, text extraction and detached text-layer renders. It then checks that PDF and DOM activity stays unchanged across a later layout opportunity.
 
 ## The layout model test
 
@@ -136,14 +140,16 @@ A fixed scenario passes by ending on the right page, which it also does when the
 | `consumer:<target>:navigate@cb#N` | the page input existed and read something else when callback N started and reads the requested page (clamped) while the window is open; the window ends at the next page request |
 | `consumer:<target>:guarded@aN` | a callback ran while the wrapper was not rendered and returned without acting, and action N is the one holding the wrapper (or the container) hidden; no callback ordinal is involved, so an extra observer delivery cannot shift it, and a guard that never ran leaves the step unrecorded |
 
-A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Recording closes when the last action has run and before the cleanup begins: the cleanup releases every hold and shows every level, and nothing it causes is recorded, so a scenario that needs a delivery must release the hold itself and wait for the delivery. Never add a step recorded where the action is dispatched, and never record from the cleanup (it uses `applyHidden`, which records nothing). A scenario meant to hit the bitmap cap sets `mustCap` and fails when its uncapped bitmap does not exceed the cap. Randomized scenarios declare nothing and are not observed, so their layout is exactly the unobserved one.
+A declared step missing from the run fails with `declared step did not happen: <step>`; one present only out of order fails with `declared step happened out of the declared order: <step>`. Recording closes when the last action has run and before the cleanup begins: the cleanup releases every hold and shows every level, and nothing it causes is recorded, so a scenario that needs a delivery must release the hold itself and wait for the delivery. Never add a step recorded where the action is dispatched, and never record from the cleanup (it uses `applyHidden`, which records nothing). A scenario meant to hit the bitmap cap sets `mustCap` and fails when its uncapped bitmap does not exceed the cap. Randomized scenarios declare no steps and install no step probes.
+
+Use `delivered` to wait for a held result to reach the viewer before declared-step recording closes. The model observes asynchronous steps through PDF events, DOM mutations and callbacks. Generated waits and persistent hides deliberately vary action timing.
 
 A scenario that dispatches a request waits for the page input with the `pageInput` action (an observed condition, never a sleep), because the `goTo` probe requires the input to exist when the action starts. When you add a fixed scenario, declare the steps its name depends on, not just the actions it runs, and wait for the thing to exist (`reached`, `painted`, `consumerObserver` with `wait`) instead of sleeping. Check the declaration with a mutation that skips the step (release after the restore, a callback that returns at once, a release left to the cleanup, a reveal from another callback, a goTo to the page the input already shows): the scenario must fail with the message above.
 
 Running it:
 
 ```bash
-npx playwright test tests/layoutModel.spec.ts --project=chromium         # fixed scenarios, then 40 runs at 1x and 10 at 2x
+CI=1 npx playwright test tests/layoutModel.spec.ts --project=chromium         # fixed scenarios, then 40 runs at 1x and 10 at 2x
 MODEL_SEEDS=20 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts --project=chromium -g "1x.*seed"   # 2000 sequences
 MODEL_SEED=123 MODEL_RUNS=100 npx playwright test tests/layoutModel.spec.ts -g "1x.*seed"                       # a different starting seed
 ```
@@ -156,7 +162,7 @@ Reading a failure: fast-check shrinks to the smallest action list. The `[cause]`
 vanilla viewer, initial page undefined
   a1. hold getTextContent(2)
   a2. goToPage(2)
-  a3. wait 250ms
+  a3. wait until getTextContent(2) is held by the viewer
   a4. hide pageWidth (width 0, height kept), release getTextContent(2), let 5 microtask ticks pass, show pageWidth, all within one frame
 page 2 is requested but no page is displayed
 ```
@@ -176,14 +182,14 @@ Name a test for the behavior it verifies, not the mechanism you hope it exercise
 ## Running
 
 ```bash
-npm test                                                       # all three engines
-npx playwright test --project=chromium                         # one engine
-npx playwright test --project=chromium -g "controls work"      # one test
-npx playwright test --headed / --debug                         # watch / step
+CI=1 npm test                                                  # all three engines
+CI=1 npx playwright test --project=chromium                         # one engine
+CI=1 npx playwright test --project=chromium -g "controls work"      # one test
+CI=1 npx playwright test --headed / --debug                         # watch / step
 npx playwright show-report                                     # traces (on-first-retry)
 ```
 
-Notes: browsers are not vendored (`npx playwright install` first); the fixture PDF is fetched over the network; and `reuseExistingServer` is on locally, so a stray `node server.cjs` will serve a **stale bundle** — `pkill -f 'node server'` when results look impossible.
+Install the browsers with `npx playwright install`. The PDF fixture needs network access. Use `CI=1` to fail if another server already owns port 8080. If the port is busy, wait and retry.
 
 ## Anti-patterns
 

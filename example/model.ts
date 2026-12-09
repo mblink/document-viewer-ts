@@ -5,6 +5,7 @@ export type Rule = 'width60' | 'contentSized' | 'canvasMaxWidth0' | 'inheritedPr
 export type Point = 'getPage' | 'getTextContent' | 'render';
 
 export type Action =
+  | { readonly kind: 'delivered'; readonly point: Point; readonly page: number }
   | { readonly kind: 'wait'; readonly ms: number }
   | { readonly kind: 'hop'; readonly n: number }
   | { readonly kind: 'goTo'; readonly page: number }
@@ -78,7 +79,11 @@ const oversample = 2.5 * (96 / 72);
 export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promise<Outcome> => {
   const { scenario, texts } = arg;
   const flat = (text: string) => text.replace(/\s+/g, '');
+  // Scenario inputs deliberately space actions across tasks and keep some
+  // boxes hidden across frames. Only those perturbations use elapsed time.
   const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+  const progress = new Set<() => void>();
+  const notifyProgress = () => { progress.forEach((check) => { check(); }); };
   const frame = () => new Promise<void>((resolve) => { requestAnimationFrame(() => { resolve(); }); });
   const numPages = texts.length;
   const clampPage = (p: number) => Math.max(1, Math.min(p, numPages));
@@ -119,6 +124,9 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
     noteCustom(document.getElementById('model')?.getAttribute('style') ?? null);
   };
 
+  const layoutWatch = new MutationObserver(notifyProgress);
+  layoutWatch.observe(host, { childList: true, attributes: true, subtree: true });
+
   const runId = h.beginRun();
   const ownEvents = () => h.pdfEvents().filter((e) => e.run === runId);
   const reported: number[] = [];
@@ -133,6 +141,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   const stopWatching = h.watchPdfEvents((e) => {
     const point = deliveredPoint[e.kind];
     if (point !== undefined && e.hold !== undefined && e.run === runId && recording.open) steps.push(holdStep(e.hold, `delivered:${point}:${e.page}:${e.hidden ? 'collapsed' : 'visible'}`));
+    if (e.run === runId) notifyProgress();
   });
   const unmet = (declared: ReadonlyArray<Step>): ReadonlyArray<string> => {
     const from = { at: 0 };
@@ -160,7 +169,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   // The only way a step is recorded besides a held call's own pdf events: the
   // probe reads the effect off the page, so a step that was only dispatched
   // never appears. 'now' reads once, right after the dispatch; `within` keeps
-  // reading, for up to 5s, for as long as its action's window is open (the
+  // reading on DOM mutations and pdf events while its action's window is open (the
   // next request for a request, the next toggle of the rule for a rule), for
   // an effect that needs the viewer to catch up. Only scenarios that declare
   // steps are observed, so the randomized runs lay the page out exactly as
@@ -172,17 +181,14 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
       return;
     }
     if (patience === 'now') return;
-    const open = patience.within;
-    const deadline = Date.now() + 5000;
-    const poll = () => {
-      if (!recording.open || !open()) return;
-      if (holds()) {
+    const check = () => {
+      if (recording.open && patience.within()) {
+        if (!holds()) return;
         steps.push(step);
-        return;
       }
-      if (Date.now() < deadline) setTimeout(poll, 10);
+      progress.delete(check);
     };
-    setTimeout(poll, 10);
+    progress.add(check);
   };
   const requests = { n: 0 };
   const startRequest = (): (() => boolean) => {
@@ -219,6 +225,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   const inEffect = { page: Number.isInteger(scenario.initial) ? scenario.initial ?? 1 : 1 };
   const onReport = (n: number) => {
     reported.push(n);
+    notifyProgress();
     if (life.torn) return;
     const want = clampPage(inEffect.page);
     if (n !== want) transient.push(`page ${n} was reported while page ${want} was requested`);
@@ -243,6 +250,30 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   let tornReports = -1;
   let teardown: () => void = () => undefined;
   let update: (page: number | undefined) => void = () => undefined;
+  const waitFor = (done: () => boolean, bound = 5000): Promise<boolean> => new Promise((resolve) => {
+    if (done()) {
+      resolve(true);
+      return;
+    }
+    const finish = (reached: boolean) => {
+      clearTimeout(timeout);
+      progress.delete(check);
+      resolve(reached);
+    };
+    const check = () => { if (done()) finish(true); };
+    const timeout = setTimeout(() => { finish(false); }, bound);
+    progress.add(check);
+  });
+  const until = async (what: string, done: () => boolean, bound?: number): Promise<boolean> => {
+    const reached = await waitFor(done, bound);
+    if (!reached) unreached.push(what + ' never happened');
+    return reached;
+  };
+
+  let teardownDone: Promise<void> = Promise.resolve();
+  const destroyViewer = () => {
+    teardownDone = h.afterPdfTeardown(teardown).catch((error: unknown) => { errors.push(String(error)); });
+  };
   let transition: (page: number | undefined, changed: boolean) => Promise<void> = () => Promise.resolve();
 
   if (scenario.mode === 'vanilla') {
@@ -258,15 +289,15 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   } else {
     const mounted = h.mountViewer(host, reactProps(scenario.initial));
     update = (page) => { mounted.update(reactProps(page)); };
-    transition = (page, changed) => Promise.race([
-      new Promise<void>((resolve) => {
-        mounted.updateInTransition(reactProps(page), () => {
-          if (changed && Number.isInteger(page)) inEffect.page = page ?? inEffect.page;
-          resolve();
-        });
-      }),
-      sleep(500),
-    ]);
+    transition = async (page, changed) => {
+      const commit = { done: false };
+      mounted.updateInTransition(reactProps(page), () => {
+        if (changed && Number.isInteger(page)) inEffect.page = page ?? inEffect.page;
+        commit.done = true;
+        notifyProgress();
+      });
+      await until('the React transition committing', () => commit.done);
+    };
     teardown = mounted.unmount;
   }
 
@@ -342,21 +373,10 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   const reachKind: Record<Point, 'pageReady' | 'textReady' | 'paintReady'> = { getPage: 'pageReady', getTextContent: 'textReady', render: 'paintReady' };
   const holdIds = new Map<string, HoldId>();
   const released = new Set<HoldId>();
-  const deliveries: ReadonlyArray<string> = ['gotPage', 'gotText', 'painted'];
+  const deliveredKind: Record<Point, 'gotPage' | 'gotText' | 'painted'> = { getPage: 'gotPage', getTextContent: 'gotText', render: 'painted' };
+  const deliveries = Object.values(deliveredKind);
   const holdEvents = (id: HoldId) => ownEvents().filter((e) => e.hold === id);
-  const holdLive = (id: HoldId) => !released.has(id) && !holdEvents(id).some((e) => deliveries.includes(e.kind));
-  const until = async (what: string, done: () => boolean): Promise<boolean> => {
-    const deadline = Date.now() + 5000;
-    while (!done()) {
-      if (Date.now() > deadline) {
-        unreached.push(`${what} never happened`);
-        return false;
-      }
-      await sleep(10);
-    }
-    return true;
-  };
-
+  const holdLive = (id: HoldId) => !released.has(id) && !holdEvents(id).some((e) => deliveries.some((kind) => kind === e.kind));
   const releases = new Map<string, () => void>();
   const releaseHold = (key: string) => {
     releases.get(key)?.();
@@ -466,6 +486,12 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
             if (reached) observe(holdStep(held, `ready:${a.point}:${a.page}`), () => ready() && holdLive(held), 'now');
           });
       }
+      case 'delivered': {
+        const held = holdIds.get(a.point + ':' + a.page);
+        return until(a.point + '(' + a.page + ') reaching the viewer', () =>
+          held !== undefined && holdEvents(held).some((e) => e.kind === deliveredKind[a.point] && e.page === a.page))
+          .then(() => undefined);
+      }
       case 'pageInput':
         return until('the viewer to have its page input', () => pageInput() !== null).then(() => undefined);
       case 'painted': {
@@ -526,6 +552,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
             queueMicrotask(() => {
               wrapper.style.display = '';
               observe(callbackStep(call, `consumer:${a.target}:reveal`), () => rendered(wrapper), 'now');
+              notifyProgress();
             });
           });
           observer.observe(target);
@@ -541,8 +568,10 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
           const target = levelEl(level);
           if (!found || target === null) return;
           attach(target);
-          const deadline = Date.now() + 5000;
-          while (!steps.some((step) => step.startsWith(`consumer:${a.target}:reveal@`)) && Date.now() < deadline) await sleep(10);
+          await until('the consumer observer revealing the wrapper', () => steps.some(
+            (step) => step.startsWith('consumer:' + a.target + ':reveal@'),
+          ));
+          await h.nextTask();
         });
       }
       case 'teardown':
@@ -550,7 +579,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
         life.torn = true;
         tornEvents = ownEvents().filter((e) => e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText').length;
         tornReports = reported.length;
-        teardown();
+        destroyViewer();
         return undefined;
     }
   };
@@ -563,7 +592,7 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
   // The declared steps are judged on what the actions alone caused: recording
   // ends before the cleanup below releases, shows or tears anything down.
   recording.open = false;
-  stopWatching();
+  notifyProgress();
   const missing = unmet(scenario.declared ?? []);
 
   releaseAll();
@@ -626,35 +655,37 @@ export const runScenario = (h: PdfHarness) => async (arg: ScenarioInput): Promis
     return out;
   };
 
-  const deadline = Date.now() + 3500;
-  let settled = 0;
-  let last = stateChecks();
-  while (Date.now() < deadline && settled < 3) {
-    await sleep(50);
-    await frame();
-    last = stateChecks();
-    settled = last.length === 0 ? settled + 1 : 0;
+  // Deliver layout changes caused by cleanup, then observe the final paint's
+  // bitmap, layer and report. A missing event leaves the state diagnostics.
+  await frame();
+  await frame();
+  if (life.torn) await teardownDone;
+  else await until('the final bitmap, layer and page report to agree', () => stateChecks().length === 0, 3500);
+  // The correct page can already be visible while an older worker result
+  // or detached text layer is still pending. Drain that work before reading
+  // the final state, including results released by cleanup.
+  try {
+    await h.untilQuiescent(runId, host);
+  } catch (error) {
+    unreached.push(String(error));
   }
-
-  const out = [...last, ...unreached, ...missing];
+  const out = [...stateChecks(), ...unreached, ...missing];
   const events = ownEvents();
   const bad = events.filter((e) => e.hidden && (e.kind === 'getPage' || e.kind === 'render' || e.kind === 'getText'));
   if (bad.length > 0) out.push(`pdf work while the page box measured 0: ${bad.map((e) => `${e.kind}(${e.page})`).join(', ')}`);
   reported.forEach((p, i) => { if (i > 0 && reported[i - 1] === p) out.push(`page ${p} was reported twice in a row`); });
   out.push(...transient);
-  if (life.torn) {
-    await sleep(300);
-    out.push(...stateChecks());
-  }
   document.querySelectorAll('style[data-model-rule]').forEach((s) => { s.remove(); });
-  if (!life.torn) teardown();
-  await sleep(50);
+  if (!life.torn) destroyViewer();
+  await teardownDone;
   await frame();
+  await frame();
+  stopWatching();
+  layoutWatch.disconnect();
   settleStyleWrites();
   styleWatch.disconnect();
   if (customWrites.size > 0) out.push(`the viewer wrote ${Array.from(customWrites).join(', ')} onto the caller's container during the run`);
   host.remove();
-  await sleep(50);
   await frame();
   window.removeEventListener('error', onError);
   return { violations: out, errors };

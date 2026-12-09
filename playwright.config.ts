@@ -28,7 +28,10 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      // The full Chromium build in Chrome's current headless mode, not the
+      // stripped-down chrome-headless-shell Playwright uses by default, so
+      // compositing and canvas behave like the browser people actually use.
+      use: { ...devices['Desktop Chrome'], channel: 'chromium' },
     },
 
     {
